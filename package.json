@@ -1,0 +1,26 @@
+{
+  "name": "avis-recherche",
+  "version": "1.0.0",
+  "description": "Plateforme PWA d avis de recherche : personnes, animaux et objets perdus ou trouvés.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unic-backend/Avis-recherche-.git"
+  },
+  "license": "UNLICENSED",
+  "bugs": {
+    "url": "https://github.com/unic-backend/Avis-recherche-/issues"
+  },
+  "homepage": "https://github.com/unic-backend/Avis-recherche-#readme",
+  "dependencies": {
+    "express": "^5.3.0"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  }
+}

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Avis de recherche — personnes, animaux et objets perdus</title>
+  <meta name="description" content="Publiez et consultez des avis de recherche : personnes disparues, animaux et objets perdus ou trouvés.">
+  <meta name="theme-color" content="#c2410c">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Aller au contenu</a>
+  <header class="topbar">
+    <a class="brand" href="#/" aria-label="Accueil — Avis de recherche">
+      <img src="/icons/icon.svg" alt="" width="32" height="32">
+      <span>Avis de recherche</span>
+    </a>
+    <nav class="topnav" aria-label="Navigation principale">
+      <a href="#/mes-avis" class="btn btn-ghost">Mes avis</a>
+      <a href="#/nouveau" class="btn btn-primary">Publier un avis</a>
+    </nav>
+  </header>
+  <main id="main" tabindex="-1"></main>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript><p class="container">Activez JavaScript pour utiliser l'application.</p></noscript>
+</body>
+</html>
