@@ -245,6 +245,16 @@ input[type=file]::file-selector-button {
 .secret { text-align: left; margin-top: 2rem; }
 .secret-input { margin: .5rem 0 .75rem; font-family: ui-monospace, monospace; font-size: .85rem !important; }
 
+/* ---------- Modération ---------- */
+.admin-list { display: grid; gap: .75rem; }
+.admin-row {
+  display: grid; grid-template-columns: 72px 1fr; gap: .5rem 1rem; align-items: center;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: .75rem;
+}
+.admin-img { width: 72px; height: 72px; object-fit: cover; border-radius: var(--radius-sm); font-size: 1.5rem; }
+.admin-info a { font-weight: 650; }
+.admin-row .actions { grid-column: 1 / -1; margin: 0; }
+
 /* ---------- Notification ---------- */
 .toast {
   position: fixed; left: 50%; bottom: calc(1.25rem + env(safe-area-inset-bottom)); z-index: 50;
@@ -266,6 +276,9 @@ input[type=file]::file-selector-button {
 
 @media (max-width: 560px) {
   .brand span { display: none; }
+  .hero { padding: 1.5rem 0 .5rem; }
+  .hero .lead { font-size: .95rem; margin-bottom: 1rem; }
+  .filters { margin: 1rem 0; }
   .topnav .btn { padding: .5rem .9rem; font-size: .88rem; }
   .filters { flex-direction: column; align-items: stretch; }
   .grid { grid-template-columns: 1fr 1fr; gap: .75rem; }

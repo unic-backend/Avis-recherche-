@@ -45,7 +45,7 @@ const dateFr = (d) =>
     .toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
 
 const telDigits = (t) => t.replace(/[^\d+]/g, '');
-const lienAvis = (id) => `${location.origin}/#/avis/${id}`;
+const lienAvis = (id) => `${location.origin}/avis/${id}`;
 
 // Codes de gestion conservés sur l'appareil.
 const mesAvis = {
@@ -55,9 +55,9 @@ const mesAvis = {
   del(id) { const m = mesAvis.all(); delete m[id]; localStorage.setItem('mes-avis', JSON.stringify(m)); },
 };
 
-function photoEl(a, cls) {
+function photoEl(a, cls, mini = false) {
   return a.photo
-    ? h('img', { class: cls, src: `/uploads/${a.photo}`, alt: `Photo : ${a.titre}`, loading: 'lazy', decoding: 'async' })
+    ? h('img', { class: cls, src: `/uploads/${a.photo}${mini ? '_m' : ''}.jpg`, alt: `Photo : ${a.titre}`, loading: mini ? 'lazy' : 'eager', decoding: 'async' })
     : h('div', { class: `${cls} placeholder`, 'aria-hidden': 'true' }, a.type === 'personne' ? '👤' : a.type === 'animal' ? '🐾' : '📦');
 }
 
@@ -145,7 +145,7 @@ function vueListe() {
 
 function carte(a) {
   return h('a', { class: `card${a.resolu ? ' resolved' : ''}`, href: `#/avis/${a.id}` },
-    h('div', { class: 'card-media' }, photoEl(a, 'card-img'), badge(a)),
+    h('div', { class: 'card-media' }, photoEl(a, 'card-img', true), badge(a)),
     h('div', { class: 'card-body' },
       h('span', { class: 'kicker' }, TYPES[a.type]),
       h('h2', { class: 'card-title' }, a.titre),
@@ -212,7 +212,7 @@ async function vueDetail(id) {
 
   $main.replaceChildren(h('article', { class: 'container narrow detail' },
     h('a', { href: '#/', class: 'back no-print' }, '← Tous les avis'),
-    h('p', { class: `print-banner ${statutClass(a)}` }, a.statut === 'perdu' ? (a.resolu ? 'RETROUVÉ' : 'AVIS DE RECHERCHE') : 'OBJET / PERSONNE TROUVÉ(E)'),
+    h('p', { class: `print-banner ${statutClass(a)}` }, a.resolu ? 'RETROUVÉ' : a.statut === 'perdu' ? 'AVIS DE RECHERCHE' : 'TROUVÉ'),
     h('div', { class: 'detail-media' }, photoEl(a, 'detail-img'), badge(a)),
     h('h1', { class: 'detail-title' }, a.titre),
     h('dl', { class: 'facts' }, infos.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
@@ -238,10 +238,9 @@ async function vueDetail(id) {
 }
 
 // ---------- Vue : formulaire ----------
-async function compresserPhoto(file) {
-  const MAX = 1200;
-  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  const ratio = Math.min(1, MAX / Math.max(bmp.width, bmp.height));
+// Le passage par canvas supprime les métadonnées EXIF (dont la position GPS).
+function versJpeg(bmp, max, qualite) {
+  const ratio = Math.min(1, max / Math.max(bmp.width, bmp.height));
   const canvas = Object.assign(document.createElement('canvas'), {
     width: Math.round(bmp.width * ratio), height: Math.round(bmp.height * ratio),
   });
@@ -249,9 +248,16 @@ async function compresserPhoto(file) {
   ctx.fillStyle = '#fff'; // fond blanc pour les images transparentes (PNG)
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-  bmp.close();
-  // Le passage par canvas supprime les métadonnées EXIF (dont la position GPS).
-  return canvas.toDataURL('image/jpeg', 0.82);
+  return canvas.toDataURL('image/jpeg', qualite);
+}
+
+async function compresserPhoto(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  try {
+    return { photo: versJpeg(bmp, 1200, 0.82), miniature: versJpeg(bmp, 480, 0.75) };
+  } finally {
+    bmp.close();
+  }
 }
 
 function champ(label, input, aide) {
@@ -287,7 +293,7 @@ function vueFormulaire() {
       if (!f) return;
       try {
         photoData = await compresserPhoto(f);
-        preview.replaceChildren(h('img', { src: photoData, alt: 'Aperçu de la photo' }),
+        preview.replaceChildren(h('img', { src: photoData.miniature, alt: 'Aperçu de la photo' }),
           h('button', { type: 'button', class: 'btn btn-ghost small', onclick: () => { photoData = null; photoInput.value = ''; preview.hidden = true; } }, 'Retirer'));
         preview.hidden = false;
       } catch { toast('Image illisible. Essayez une autre photo.', 'error'); photoInput.value = ''; }
@@ -343,7 +349,7 @@ function vueFormulaire() {
     const data = Object.fromEntries(new FormData(form));
     delete data.consent;
     if (form.type.value === 'objet') data.age = '';
-    data.photo = photoData;
+    Object.assign(data, photoData || {});
     try {
       const { id, token } = await api('/api/avis', { method: 'POST', body: JSON.stringify(data) });
       mesAvis.set(id, token);
@@ -371,7 +377,7 @@ function vueConfirmation(id, token) {
     h('p', { class: 'lead' }, 'Partagez-le maintenant : chaque partage compte.'),
     h('div', { class: 'actions center' },
       h('a', { class: 'btn btn-primary', href: `#/avis/${id}` }, 'Voir l\'avis'),
-      h('a', { class: 'btn btn-whatsapp', href: `https://wa.me/?text=${encodeURIComponent(lienAvis(id))}`, target: '_blank', rel: 'noopener' }, 'Diffuser sur WhatsApp')),
+      h('a', { class: 'btn btn-whatsapp', href: `https://wa.me/?text=${encodeURIComponent(`Aidez-nous à partager cet avis 🙏\n${lienAvis(id)}`)}`, target: '_blank', rel: 'noopener' }, 'Diffuser sur WhatsApp')),
     h('div', { class: 'secret' },
       h('h2', {}, '🔑 Votre lien de gestion'),
       h('p', {}, 'Gardez-le précieusement : il permet de marquer l\'avis comme résolu ou de le supprimer depuis un autre appareil. Ne le partagez pas.'),
@@ -398,19 +404,60 @@ async function vueMesAvis() {
   res.forEach((r, i) => { if (r.status === 'fulfilled') grille.append(carte(r.value)); else if (r.reason?.message === 'Avis introuvable.') mesAvis.del(ids[i]); });
 }
 
+// ---------- Vue : modération ----------
+async function vueAdmin() {
+  setTitle('Modération');
+  const cle = sessionStorage.getItem('admin');
+  const liste = h('div', { class: 'admin-list' });
+  $main.replaceChildren(h('div', { class: 'container narrow' },
+    h('h1', {}, 'Modération'),
+    h('p', { class: 'lead' }, 'Avis signalés. « Valider » les protège définitivement contre les faux signalements.'),
+    liste));
+
+  if (!cle) {
+    const input = h('input', { type: 'password', autocomplete: 'off', 'aria-label': 'Clé admin', placeholder: 'Clé admin' });
+    liste.append(h('form', { class: 'form', onsubmit: (e) => { e.preventDefault(); sessionStorage.setItem('admin', input.value); vueAdmin(); } },
+      input, h('button', { class: 'btn btn-primary' }, 'Entrer')));
+    return;
+  }
+  const opts = (method) => ({ method, headers: { 'X-Admin': cle } });
+  const action = (fn) => async () => { try { await fn(); } catch (e) { toast(e.message, 'error'); } };
+  let avis;
+  try { avis = await api('/api/admin/signales', opts('GET')); } catch (e) {
+    sessionStorage.removeItem('admin');
+    toast(e.message, 'error');
+    return vueAdmin();
+  }
+  if (!avis.length) { liste.append(h('p', { class: 'empty' }, 'Aucun avis signalé. 🎉')); return; }
+  liste.append(...avis.map((a) => h('div', { class: 'admin-row' },
+    photoEl(a, 'admin-img', true),
+    h('div', { class: 'admin-info' },
+      h('a', { href: `#/avis/${a.id}` }, a.titre),
+      h('p', { class: 'meta' }, `${a.signalements} signalement(s) · ${a.ville} · ${a.contact_tel}`)),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn btn-success small', onclick: action(async () => { await api(`/api/admin/avis/${a.id}/valider`, opts('POST')); toast('Avis validé.', 'success'); vueAdmin(); }) }, 'Valider'),
+      h('button', { class: 'btn btn-danger small', onclick: action(async () => {
+        if (!confirm('Supprimer définitivement cet avis ?')) return;
+        await api(`/api/admin/avis/${a.id}`, opts('DELETE')); toast('Avis supprimé.'); vueAdmin();
+      }) }, 'Supprimer')))));
+}
+
 // ---------- Routeur ----------
 function focusMain() { $main.focus({ preventScroll: true }); scrollTo(0, 0); }
 
 function router() {
+  const direct = /^\/avis\/(\d+)$/.exec(location.pathname);
+  if (direct) { history.replaceState(null, '', `/#/avis/${direct[1]}`); return router(); }
   const [, route, id, token] = location.hash.split('/');
   if (route === 'gerer' && id && token) {
     mesAvis.set(id, token);
-    history.replaceState(null, '', `#/avis/${id}`);
+    history.replaceState(null, '', `/#/avis/${id}`);
     return router();
   }
   if (route === 'avis' && id) vueDetail(id);
   else if (route === 'nouveau') vueFormulaire();
   else if (route === 'mes-avis') vueMesAvis();
+  else if (route === 'admin') vueAdmin();
   else vueListe();
   focusMain();
 }
