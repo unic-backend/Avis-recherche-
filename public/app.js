@@ -67,8 +67,87 @@ function badge(a) {
 
 function setTitle(t) { document.title = t ? `${t} — Avis de recherche` : 'Avis de recherche'; }
 
+// ---------- Localisation ----------
+const RAYONS = [[1, '1 km'], [3, '3 km — quartiers voisins'], [5, '5 km'], [10, '10 km'], [25, '25 km'], [50, '50 km — toute la région']];
+const dansSenegal = ({ lat, lng }) => lat >= 12.2 && lat <= 16.8 && lng >= -17.6 && lng <= -11.3;
+
+let localitesP;
+const localites = () => (localitesP ??= fetch('/localites.json')
+  .then((r) => r.json())
+  .then((l) => l.map(([nom, dep, lat, lng]) => ({ nom, label: `${nom}, ${dep}`, lat, lng })))
+  .catch(() => { localitesP = null; return []; }));
+
+function distanceKm(a, b) {
+  const rad = Math.PI / 180;
+  const h = Math.sin(((b.lat - a.lat) * rad) / 2) ** 2 +
+    Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(((b.lng - a.lng) * rad) / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
+const plusProche = (pos, liste) =>
+  liste.reduce((best, x) => (!best || distanceKm(pos, x) < distanceKm(pos, best) ? x : best), null);
+
+function maPosition() {
+  return new Promise((ok, ko) => {
+    if (!navigator.geolocation) return ko(new Error('Géolocalisation indisponible sur cet appareil.'));
+    navigator.geolocation.getCurrentPosition(
+      (p) => {
+        const pos = { lat: p.coords.latitude, lng: p.coords.longitude };
+        dansSenegal(pos) ? ok(pos) : ko(new Error('Votre position est hors du Sénégal. Choisissez un quartier.'));
+      },
+      (e) => ko(new Error(e.code === 1 ? 'Autorisez l\'accès à votre position, ou choisissez un quartier.' : 'Position introuvable. Choisissez un quartier.')),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 });
+  });
+}
+
+// Champ « quartier » : liste nationale de localités + bouton GPS. Renvoie toujours des coordonnées.
+function champLocalite(name, label) {
+  const MSG = 'Choisissez une proposition de la liste, ou utilisez 📍.';
+  const datalist = h('datalist', { id: `liste-${name}` });
+  localites().then((l) => datalist.append(...l.map((x) => h('option', { value: x.label }))));
+  let pos = null;
+  const etat = h('small', { class: 'help', 'aria-live': 'polite' }, 'Tapez un quartier ou une ville, ou utilisez votre position.');
+  const input = h('input', {
+    name, id: `f-${name}`, required: true, list: `liste-${name}`, autocomplete: 'off', placeholder: 'Ex. : Gueule Tapée, Dakar',
+    oninput: async () => {
+      const v = input.value.trim().toLowerCase();
+      const l = await localites();
+      const m = l.find((x) => x.label.toLowerCase() === v) || l.find((x) => x.nom.toLowerCase() === v);
+      pos = m && { lat: m.lat, lng: m.lng };
+      input.setCustomValidity(pos ? '' : MSG);
+      etat.textContent = pos ? '✓ Zone reconnue' : MSG;
+    },
+  });
+  input.setCustomValidity(MSG);
+  const gps = h('button', {
+    type: 'button', class: 'btn btn-ghost',
+    onclick: async () => {
+      gps.disabled = true;
+      etat.textContent = 'Localisation en cours…';
+      try {
+        const p = await maPosition();
+        const proche = plusProche(p, await localites());
+        pos = p;
+        input.value = proche ? `Près de ${proche.label}` : 'Ma position';
+        input.setCustomValidity('');
+        input.removeAttribute('aria-invalid');
+        etat.textContent = '✓ Position GPS utilisée (arrondie à 100 m)';
+      } catch (e) {
+        etat.textContent = e.message;
+      } finally {
+        gps.disabled = false;
+      }
+    },
+  }, '📍 Ma position');
+  const el = h('div', { class: 'field' },
+    h('label', { for: input.id }, label, h('span', { class: 'req', 'aria-hidden': 'true' }, ' *')),
+    h('div', { class: 'loc' }, input, gps), etat, datalist);
+  return { el, valeur: () => (pos ? { label: input.value.trim(), ...pos } : null) };
+}
+
 // ---------- Vue : liste ----------
 const filtres = { q: '', type: '', statut: '', resolu: '0' };
+let autour = {}; // { lat, lng, rayon } quand « Près de moi » est actif
 
 function vueListe() {
   setTitle('');
@@ -84,7 +163,7 @@ function vueListe() {
     }
     ctrl?.abort();
     ctrl = new AbortController();
-    const params = new URLSearchParams({ ...filtres, page });
+    const params = new URLSearchParams({ ...filtres, ...autour, page });
     try {
       const { avis, suivant } = await api(`/api/avis?${params}`, { signal: ctrl.signal });
       if (reset) grille.replaceChildren();
@@ -119,6 +198,20 @@ function vueListe() {
       }));
   }
 
+  const presDeMoi = h('button', {
+    type: 'button', class: 'chip', 'aria-pressed': String(!!autour.lat),
+    onclick: async () => {
+      if (autour.lat) { autour = {}; presDeMoi.setAttribute('aria-pressed', 'false'); return charger(); }
+      try {
+        presDeMoi.disabled = true;
+        const p = await maPosition();
+        autour = { lat: p.lat.toFixed(3), lng: p.lng.toFixed(3), rayon: 10 };
+        presDeMoi.setAttribute('aria-pressed', 'true');
+        charger();
+      } catch (e) { toast(e.message, 'error'); } finally { presDeMoi.disabled = false; }
+    },
+  }, '📍 Près de moi (10 km)');
+
   let debounce;
   const recherche = h('input', {
     type: 'search', class: 'search', placeholder: 'Nom, objet, ville, quartier…', value: filtres.q,
@@ -136,9 +229,14 @@ function vueListe() {
       h('div', { class: 'filters' },
         chips('type', [['', 'Tout'], ['personne', 'Personnes'], ['animal', 'Animaux'], ['objet', 'Objets']], 'Catégorie'),
         chips('statut', [['', 'Perdus et trouvés'], ['perdu', 'Recherchés'], ['trouve', 'Trouvés']], 'Statut'),
+        presDeMoi,
         h('label', { class: 'toggle' },
           h('input', { type: 'checkbox', checked: filtres.resolu === '1', onchange: (e) => { filtres.resolu = e.target.checked ? '1' : '0'; charger(); } }),
           'Afficher les cas résolus')),
+      !localStorage.getItem('alertes') && h('a', { class: 'promo', href: '#/alertes' },
+        h('span', { class: 'promo-icon', 'aria-hidden': 'true' }, '🔔'),
+        h('span', {}, h('strong', {}, 'Soyez alerté immédiatement'), h('br'), 'si quelqu\'un disparaît près de chez vous.'),
+        h('span', { class: 'promo-cta' }, 'Activer →')),
       grille, plus));
   charger();
 }
@@ -205,7 +303,7 @@ async function vueDetail(id) {
   const infos = [
     ['Catégorie', TYPES[a.type]],
     a.age != null && ['Âge', `${a.age} ans`],
-    ['Ville', a.ville],
+    ['Quartier / localité', a.ville],
     a.lieu && ['Lieu précis', a.lieu],
     [a.statut === 'perdu' ? 'Depuis le' : 'Trouvé le', dateFr(a.date_evenement)],
   ].filter(Boolean);
@@ -227,7 +325,8 @@ async function vueDetail(id) {
     h('div', { class: 'actions no-print' },
       h('button', { class: 'btn btn-ghost', onclick: partager }, '↗ Partager'),
       h('a', { class: 'btn btn-ghost', href: `https://wa.me/?text=${encodeURIComponent(`${texteParta}\n${lien}`)}`, target: '_blank', rel: 'noopener' }, 'Diffuser sur WhatsApp'),
-      h('button', { class: 'btn btn-ghost', onclick: () => print() }, '🖨 Imprimer l\'affiche')),
+      h('button', { class: 'btn btn-ghost', onclick: () => print() }, '🖨 Imprimer l\'affiche'),
+      a.lat != null && h('a', { class: 'btn btn-ghost', href: `https://www.google.com/maps/search/?api=1&query=${a.lat},${a.lng}`, target: '_blank', rel: 'noopener' }, '🗺 Voir sur la carte')),
     token && h('section', { class: 'owner no-print' },
       h('h2', {}, 'Gérer mon avis'),
       h('div', { class: 'actions' },
@@ -280,6 +379,7 @@ function vueFormulaire() {
   setTitle('Publier un avis');
   let photoData = null;
   const today = new Date().toISOString().slice(0, 10);
+  const loc = champLocalite('ville', 'Quartier / localité');
 
   const preview = h('div', { class: 'photo-preview', hidden: true });
   const age = champ('Âge', h('input', { name: 'age', type: 'number', min: 0, max: 130, inputmode: 'numeric' }));
@@ -310,8 +410,8 @@ function vueFormulaire() {
       placeholder: 'Signes distinctifs, vêtements portés, couleur, marque, circonstances…' })),
     h('div', { class: 'row' },
       champ('Date', h('input', { name: 'date_evenement', type: 'date', required: true, max: today, value: today })),
-      champ('Ville', h('input', { name: 'ville', required: true, minlength: 2, maxlength: 80, autocomplete: 'address-level2' }))),
-    champ('Lieu précis', h('input', { name: 'lieu', maxlength: 160, placeholder: 'Quartier, rue, repère…' })),
+      loc.el),
+    champ('Lieu précis', h('input', { name: 'lieu', maxlength: 160, placeholder: 'Rue, école, marché, repère…' })),
     champ('Photo', photoInput, 'Une photo récente et nette augmente fortement les chances.'),
     preview,
     h('div', { class: 'row' },
@@ -348,14 +448,19 @@ function vueFormulaire() {
     btn.textContent = 'Publication…';
     const data = Object.fromEntries(new FormData(form));
     delete data.consent;
+    delete data.photo; // le fichier brut n'est jamais envoyé : seule la version compressée part
+    delete data.miniature;
     if (form.type.value === 'objet') data.age = '';
     Object.assign(data, photoData || {});
+    const { lat, lng } = loc.valeur();
+    Object.assign(data, { lat, lng });
     try {
-      const { id, token } = await api('/api/avis', { method: 'POST', body: JSON.stringify(data) });
+      const { id, token, alertes } = await api('/api/avis', { method: 'POST', body: JSON.stringify(data) });
       mesAvis.set(id, token);
-      vueConfirmation(id, token);
+      vueConfirmation(id, token, alertes, data.ville);
     } catch (err) {
-      (err.data?.champs || []).forEach((n) => form.elements[n]?.setAttribute('aria-invalid', 'true'));
+      (err.data?.champs || []).map((n) => (n === 'position' ? 'ville' : n))
+        .forEach((n) => form.elements[n]?.setAttribute('aria-invalid', 'true'));
       toast(err.message, 'error');
       btn.disabled = false;
       btn.textContent = 'Publier l\'avis';
@@ -369,12 +474,15 @@ function vueFormulaire() {
     form));
 }
 
-function vueConfirmation(id, token) {
+function vueConfirmation(id, token, alertes = 0, zone = '') {
   const gestion = `${location.origin}/#/gerer/${id}/${token}`;
   $main.replaceChildren(h('div', { class: 'container narrow confirm' },
     h('div', { class: 'confirm-icon', 'aria-hidden': 'true' }, '✓'),
     h('h1', {}, 'Avis publié'),
-    h('p', { class: 'lead' }, 'Partagez-le maintenant : chaque partage compte.'),
+    h('p', { class: `alert-sent ${alertes ? 'ok' : ''}` }, alertes
+      ? `🔔 Alerte envoyée à ${alertes} personne${alertes > 1 ? 's' : ''} autour de ${zone}.`
+      : '🔔 Personne n\'est encore abonné aux alertes de cette zone.'),
+    h('p', { class: 'lead' }, 'Partagez-le maintenant sur WhatsApp : chaque partage compte.'),
     h('div', { class: 'actions center' },
       h('a', { class: 'btn btn-primary', href: `#/avis/${id}` }, 'Voir l\'avis'),
       h('a', { class: 'btn btn-whatsapp', href: `https://wa.me/?text=${encodeURIComponent(`Aidez-nous à partager cet avis 🙏\n${lienAvis(id)}`)}`, target: '_blank', rel: 'noopener' }, 'Diffuser sur WhatsApp')),
@@ -402,6 +510,96 @@ async function vueMesAvis() {
   }
   const res = await Promise.allSettled(ids.map((id) => api(`/api/avis/${id}`)));
   res.forEach((r, i) => { if (r.status === 'fulfilled') grille.append(carte(r.value)); else if (r.reason?.message === 'Avis introuvable.') mesAvis.del(ids[i]); });
+}
+
+// ---------- Vue : alertes de zone ----------
+const b64urlVersOctets = (b64) => Uint8Array.from(
+  atob(b64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+
+async function abonnementActuel() {
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+
+async function vueAlertes() {
+  setTitle('Alertes de mon quartier');
+  const supporte = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  const iphone = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const installe = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const zones = h('div', { class: 'zones', 'aria-live': 'polite' });
+  const page = h('div', { class: 'container narrow' },
+    h('a', { href: '#/', class: 'back' }, '← Retour'),
+    h('h1', {}, '🔔 Alertes de mon quartier'),
+    h('p', { class: 'lead' }, 'Recevez une notification dès qu\'un enfant, une personne, un animal ou un objet est signalé près de chez vous. Gratuit, sans inscription.'));
+  $main.replaceChildren(page);
+
+  if (!supporte) {
+    page.append(h('p', { class: 'notice' }, iphone
+      ? '📱 Sur iPhone : touchez Partager ⬆️ puis « Sur l\'écran d\'accueil ». Ouvrez ensuite l\'application depuis l\'écran d\'accueil et revenez sur cette page.'
+      : 'Votre navigateur ne gère pas les notifications. Utilisez Chrome, Firefox ou Edge à jour.'));
+    return;
+  }
+  if (iphone && !installe) page.append(h('p', { class: 'notice' }, '📱 Sur iPhone, installez d\'abord l\'application : Partager ⬆️ → « Sur l\'écran d\'accueil ».'));
+
+  async function afficherZones() {
+    const sub = await abonnementActuel();
+    const liste = sub ? await api('/api/alertes/mes-zones', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => []) : [];
+    if (liste.length) localStorage.setItem('alertes', '1'); else localStorage.removeItem('alertes');
+    zones.replaceChildren(...(liste.length ? [h('h2', {}, 'Mes zones surveillées')] : []), ...liste.map((z) => h('div', { class: 'zone-row' },
+      h('div', {}, h('strong', {}, z.zone), h('p', { class: 'meta' },
+        `Rayon ${z.rayon_km} km · ${z.types.split(',').map((t) => TYPES[t]).join(', ')}`)),
+      h('button', {
+        class: 'btn btn-ghost small', 'aria-label': `Arrêter les alertes pour ${z.zone}`,
+        onclick: async () => {
+          try {
+            await api('/api/alertes/supprimer', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint, id: z.id }) });
+            toast('Zone retirée.');
+            afficherZones();
+          } catch (e) { toast(e.message, 'error'); }
+        },
+      }, 'Retirer'))));
+  }
+
+  const loc = champLocalite('zone', 'Mon quartier ou ma ville');
+  const rayon = h('select', { name: 'rayon', id: 'f-rayon' }, RAYONS.map(([v, t]) => h('option', { value: v, selected: v === 3 }, t)));
+  const types = h('fieldset', { class: 'field checks' }, h('legend', { class: 'label' }, 'Me prévenir pour'),
+    [['personne', 'Personnes disparues', true], ['animal', 'Animaux', false], ['objet', 'Objets', false]].map(([v, t, c]) =>
+      h('label', {}, h('input', { type: 'checkbox', name: 'types', value: v, checked: c }), t)));
+  const bouton = h('button', { class: 'btn btn-primary block', type: 'submit' }, '🔔 Activer les alertes');
+
+  const form = h('form', { class: 'form', novalidate: true }, loc.el, champ('Rayon', rayon), types, bouton,
+    h('p', { class: 'help' }, 'Votre position n\'est jamais publiée. Elle est arrondie à 100 m et sert uniquement à choisir les alertes.'));
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const zone = loc.valeur();
+    const choix = [...form.querySelectorAll('[name=types]:checked')].map((c) => c.value);
+    if (!zone) { form.zone.setAttribute('aria-invalid', 'true'); form.zone.focus(); return toast('Choisissez votre quartier.', 'error'); }
+    if (!choix.length) return toast('Cochez au moins une catégorie.', 'error');
+    if (Notification.permission === 'denied') return toast('Notifications bloquées : autorisez-les dans les réglages du navigateur.', 'error');
+    bouton.disabled = true;
+    try {
+      if ((await Notification.requestPermission()) !== 'granted') throw new Error('Autorisez les notifications pour recevoir les alertes.');
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        const { cle } = await api('/api/alertes/cle');
+        sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlVersOctets(cle) });
+      }
+      await api('/api/alertes', { method: 'POST', body: JSON.stringify({
+        abonnement: sub.toJSON(), lat: zone.lat, lng: zone.lng, rayon: Number(rayon.value), types: choix, zone: zone.label,
+      }) });
+      toast(`Alertes activées : ${zone.label}`, 'success');
+      afficherZones();
+    } catch (err) {
+      toast(err.message || 'Activation impossible.', 'error');
+    } finally {
+      bouton.disabled = false;
+    }
+  });
+
+  page.append(zones, form);
+  afficherZones();
 }
 
 // ---------- Vue : modération ----------
@@ -443,7 +641,7 @@ async function vueAdmin() {
 }
 
 // ---------- Routeur ----------
-function focusMain() { $main.focus({ preventScroll: true }); scrollTo(0, 0); }
+function focusMain() { $toast.className = 'toast'; $main.focus({ preventScroll: true }); scrollTo(0, 0); }
 
 function router() {
   const direct = /^\/avis\/(\d+)$/.exec(location.pathname);
@@ -458,6 +656,7 @@ function router() {
   else if (route === 'nouveau') vueFormulaire();
   else if (route === 'mes-avis') vueMesAvis();
   else if (route === 'admin') vueAdmin();
+  else if (route === 'alertes') vueAlertes();
   else vueListe();
   focusMain();
 }

@@ -1,10 +1,10 @@
 'use strict';
 // Incrémenter VERSION à chaque déploiement pour renouveler le cache.
-const VERSION = 'v2';
+const VERSION = 'v3';
 const SHELL = `shell-${VERSION}`;
 const RUNTIME = `runtime-${VERSION}`;
 const MAX_RUNTIME = 120; // entrées max (avis + photos) pour ne pas saturer le téléphone
-const FICHIERS_SHELL = ['/', '/app.js', '/style.css', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
+const FICHIERS_SHELL = ['/', '/app.js', '/style.css', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/localites.json'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FICHIERS_SHELL)).then(() => self.skipWaiting()));
@@ -72,4 +72,32 @@ self.addEventListener('fetch', (e) => {
 
   // Application : réseau d'abord pour rester à jour, cache si hors ligne.
   reseauDabord(e, SHELL, FICHIERS_SHELL.includes(url.pathname));
+});
+
+// ---------- Alertes de zone ----------
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data ? e.data.json() : {}; } catch { /* message non JSON */ }
+  e.waitUntil(self.registration.showNotification(d.title || 'Nouvel avis près de chez vous', {
+    body: d.body || '',
+    icon: '/icons/icon-192.png',
+    badge: '/icons/icon-192.png',
+    image: d.image,
+    tag: d.tag,
+    renotify: !!d.tag,
+    data: { url: d.url || '/' },
+    lang: 'fr',
+  }));
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = new URL(e.notification.data?.url || '/', location.origin).href;
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
+      const win = wins.find((w) => new URL(w.url).origin === location.origin);
+      if (!win) return self.clients.openWindow(url);
+      return win.focus().then(() => win.navigate(url)).catch(() => self.clients.openWindow(url));
+    })
+  );
 });

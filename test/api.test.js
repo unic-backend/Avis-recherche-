@@ -2,6 +2,8 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const https = require('node:https');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -12,6 +14,26 @@ const ADMIN = 'cle-admin-test';
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'avis-test-'));
 let srv;
 
+// Faux service push (HTTPS local) : enregistre les notifications reçues.
+const recus = [];
+const pushSrv = https.createServer({
+  key: fs.readFileSync(path.join(__dirname, 'fixtures', 'push-test.key')),
+  cert: fs.readFileSync(path.join(__dirname, 'fixtures', 'push-test.crt')),
+}, (rq, rs) => {
+  recus.push({ chemin: rq.url, encodage: rq.headers['content-encoding'], auth: rq.headers.authorization, urgence: rq.headers.urgency });
+  rs.writeHead(rq.url === '/push/disparu' ? 410 : 201).end();
+});
+
+function abonnement(nom) {
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  return {
+    endpoint: `https://127.0.0.1:${pushSrv.address().port}/push/${nom}`,
+    keys: { p256dh: ecdh.getPublicKey('base64url'), auth: crypto.randomBytes(16).toString('base64url') },
+  };
+}
+const attendre = (ms) => new Promise((r) => setTimeout(r, ms));
+
 // Plus petit JPEG valide (1×1 pixel).
 const JPEG = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
 
@@ -19,7 +41,7 @@ const avisValide = (extra = {}) => ({
   type: 'personne', statut: 'perdu', titre: 'Awa Diop, 8 ans',
   description: 'Robe jaune, tresses, vue près du marché.', ville: 'Dakar', lieu: 'Médina',
   date_evenement: new Date().toISOString().slice(0, 10), contact_nom: 'Moussa',
-  contact_tel: '+221 77 123 45 67', age: '8', ...extra,
+  contact_tel: '+221 77 123 45 67', age: '8', lat: 14.6868, lng: -17.4562, ...extra, // Gueule Tapée
 });
 
 async function req(method, url, { body, headers = {}, raw } = {}) {
@@ -35,8 +57,12 @@ async function req(method, url, { body, headers = {}, raw } = {}) {
 const creer = async (extra) => (await req('POST', '/api/avis', { body: avisValide(extra) })).data;
 
 before(async () => {
+  await new Promise((ok) => pushSrv.listen(0, '127.0.0.1', ok));
   srv = spawn(process.execPath, ['--no-warnings', path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN },
+    env: {
+      ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 30,
+      PUSH_HOSTS: '127.0.0.1', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: '', https_proxy: '',
+    },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise((ok, ko) => {
@@ -47,6 +73,7 @@ before(async () => {
 
 after(() => {
   srv.kill('SIGTERM');
+  pushSrv.close();
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
 });
 
@@ -143,8 +170,77 @@ test('en-têtes de sécurité', async () => {
   assert.equal(headers.get('x-powered-by'), null);
 });
 
-test('limite anti-spam : 10 publications par heure', async () => {
+test('position obligatoire et limitée au Sénégal', async () => {
+  const sans = await req('POST', '/api/avis', { body: avisValide({ lat: undefined, lng: undefined }) });
+  assert.deepEqual(sans.data.champs, ['position']);
+  const paris = await req('POST', '/api/avis', { body: avisValide({ lat: 48.85, lng: 2.35 }) });
+  assert.deepEqual(paris.data.champs, ['position']);
+});
+
+test('recherche autour d\'un point', async () => {
+  const { id } = await creer({ lat: 12.583, lng: -16.272, titre: 'Vélo à Ziguinchor' });
+  const zig = await req('GET', '/api/avis?lat=12.58&lng=-16.27&rayon=10');
+  assert.deepEqual(zig.data.avis.map((a) => a.id), [id]);
+  const dakar = await req('GET', '/api/avis?lat=14.687&lng=-17.456&rayon=10');
+  assert.ok(!dakar.data.avis.some((a) => a.id === id));
+});
+
+test('abonnement : validations (service push inconnu refusé)', async () => {
+  const base = { lat: 14.6868, lng: -17.4562, rayon: 3, types: ['personne'], zone: 'Gueule Tapée, Dakar' };
+  const pirate = { endpoint: 'https://evil.example/x', keys: abonnement('x').keys };
+  assert.equal((await req('POST', '/api/alertes', { body: { ...base, abonnement: pirate } })).status, 400);
+  assert.equal((await req('POST', '/api/alertes', { body: { ...base, rayon: 7, abonnement: abonnement('x') } })).status, 400);
+  assert.equal((await req('POST', '/api/alertes', { body: { ...base, lat: 48.8, abonnement: abonnement('x') } })).status, 400);
+  const cle = await req('GET', '/api/alertes/cle');
+  assert.match(cle.data.cle, /^[A-Za-z0-9_-]{80,}$/);
+});
+
+test('alertes de zone : bons destinataires, catégories, nettoyage', async () => {
+  const zones = [
+    ['medina', 14.6805, -17.4500, 3, ['personne']],          // ~0,8 km de Gueule Tapée
+    ['fann', 14.6900, -17.4650, 3, ['personne', 'animal']],  // ~1 km
+    ['thies', 14.7910, -16.9260, 25, ['personne']],         // ~58 km : hors rayon
+    ['objets', 14.6880, -17.4480, 5, ['objet']],            // catégorie différente
+    ['disparu', 14.6920, -17.4420, 3, ['personne']],        // service renvoie 410
+  ];
+  const subs = {};
+  for (const [nom, lat, lng, rayon, types] of zones) {
+    subs[nom] = abonnement(nom);
+    const r = await req('POST', '/api/alertes', { body: { abonnement: subs[nom], lat, lng, rayon, types, zone: nom } });
+    assert.equal(r.status, 201, nom);
+  }
+  // Deuxième zone pour Médina : une seule notification quand même.
+  await req('POST', '/api/alertes', { body: { abonnement: subs.medina, lat: 14.6868, lng: -17.4562, rayon: 1, types: ['personne'], zone: 'GT' } });
+
+  const { alertes } = await creer({ titre: 'Enfant perdu à Gueule Tapée' });
+  assert.equal(alertes, 3);
+  await attendre(800);
+  assert.deepEqual(recus.map((r) => r.chemin).sort(), ['/push/disparu', '/push/fann', '/push/medina']);
+  assert.ok(recus.every((r) => r.encodage === 'aes128gcm' && /^vapid t=/.test(r.auth) && r.urgence === 'high'));
+
+  // L'abonnement 410 a été supprimé ; seul Fann suit les animaux.
+  recus.length = 0;
+  const animal = await creer({ type: 'animal', titre: 'Chat perdu', age: '' });
+  assert.equal(animal.alertes, 1);
+  await attendre(500);
+  assert.deepEqual(recus.map((r) => r.chemin), ['/push/fann']);
+
+  const mes = await req('POST', '/api/alertes/mes-zones', { body: { endpoint: subs.medina.endpoint } });
+  assert.equal(mes.data.length, 2);
+  await req('POST', '/api/alertes/supprimer', { body: { endpoint: subs.medina.endpoint } });
+  assert.equal((await req('POST', '/api/alertes/mes-zones', { body: { endpoint: subs.medina.endpoint } })).data.length, 0);
+});
+
+test('anti-abus : 3 alertes de zone par jour et par IP', async () => {
+  // 2 diffusions déjà faites au test précédent.
+  assert.equal((await creer()).alertes, 1);
+  const bloquee = await creer();
+  assert.equal(bloquee.alertes, 0);
+  assert.ok(bloquee.id > 0, "l'avis est publié même sans alerte");
+});
+
+test('limite anti-spam des publications', async () => {
   let r;
-  for (let i = 0; i < 12; i++) r = await req('POST', '/api/avis', { body: avisValide() });
+  for (let i = 0; i < 32; i++) r = await req('POST', '/api/avis', { body: avisValide() });
   assert.equal(r.status, 429);
 });

@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const webpush = require('web-push');
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -14,6 +15,14 @@ const MAX_PHOTO_BYTES = 3 * 1024 * 1024;
 const MAX_THUMB_BYTES = 400 * 1024;
 const TYPES = ['personne', 'animal', 'objet'];
 const STATUTS = ['perdu', 'trouve'];
+const RAYONS_KM = [1, 3, 5, 10, 25, 50];
+const MAX_ZONES_PAR_APPAREIL = 5;
+// Sénégal (avec une marge) : toute position hors de cette zone est refusée.
+const ZONE = { latMin: 12.2, latMax: 16.8, lngMin: -17.6, lngMax: -11.3 };
+// Seuls les services push officiels des navigateurs sont contactés (évite d'utiliser le serveur pour joindre n'importe quelle adresse).
+const PUSH_HOSTS = (process.env.PUSH_HOSTS ||
+  'fcm.googleapis.com,updates.push.services.mozilla.com,web.push.apple.com,.notify.windows.com,.push.apple.com')
+  .split(',').map((h) => h.trim()).filter(Boolean);
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
@@ -39,6 +48,8 @@ db.exec(`
     resolu INTEGER NOT NULL DEFAULT 0,
     signalements INTEGER NOT NULL DEFAULT 0,
     protege INTEGER NOT NULL DEFAULT 0,
+    lat REAL,
+    lng REAL,
     token_hash TEXT NOT NULL,
     cree_le TEXT NOT NULL DEFAULT (datetime('now'))
   );
@@ -49,17 +60,46 @@ db.exec(`
     ip_hash TEXT NOT NULL,
     PRIMARY KEY (avis_id, ip_hash)
   );
+  CREATE TABLE IF NOT EXISTS abonnements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    endpoint TEXT NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    rayon_km REAL NOT NULL,
+    types TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    cree_le TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (endpoint, lat, lng)
+  );
+  CREATE INDEX IF NOT EXISTS idx_abonnements_pos ON abonnements (lat, lng);
 `);
 
-// Migration : bases créées avant l'ajout de la modération.
-if (!db.prepare('PRAGMA table_info(avis)').all().some((c) => c.name === 'protege')) {
-  db.exec('ALTER TABLE avis ADD COLUMN protege INTEGER NOT NULL DEFAULT 0');
+// Migrations : colonnes ajoutées après la première version.
+const colonnes = new Set(db.prepare('PRAGMA table_info(avis)').all().map((c) => c.name));
+for (const [nom, def] of [['protege', 'INTEGER NOT NULL DEFAULT 0'], ['lat', 'REAL'], ['lng', 'REAL']]) {
+  if (!colonnes.has(nom)) db.exec(`ALTER TABLE avis ADD COLUMN ${nom} ${def}`);
 }
+db.exec('CREATE INDEX IF NOT EXISTS idx_avis_pos ON avis (lat, lng)');
+
+// Clés VAPID (notifications push) : variables d'environnement, sinon générées une fois et conservées.
+const VAPID = (() => {
+  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) {
+    return { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY };
+  }
+  const fichier = path.join(DATA_DIR, 'vapid.json');
+  if (fs.existsSync(fichier)) return JSON.parse(fs.readFileSync(fichier, 'utf8'));
+  const cles = webpush.generateVAPIDKeys();
+  fs.writeFileSync(fichier, JSON.stringify(cles), { mode: 0o600 });
+  return cles;
+})();
+webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:alertes@example.org', VAPID.publicKey, VAPID.privateKey);
 
 // Un avis validé par l'admin (protege = 1) ne peut plus être masqué par des signalements.
 const VISIBLE = `(signalements < ${REPORTS_TO_HIDE} OR protege = 1)`;
 const PUBLIC_COLS = `id, type, statut, titre, description, age, ville, lieu, date_evenement,
-  photo, contact_nom, contact_tel, resolu, cree_le`;
+  photo, contact_nom, contact_tel, resolu, lat, lng, cree_le`;
 
 const stmt = {
   avisVisible: db.prepare(`SELECT ${PUBLIC_COLS} FROM avis WHERE id = ? AND ${VISIBLE}`),
@@ -98,16 +138,100 @@ function decoderJpeg(dataUrl, maxBytes) {
 const fichiersPhoto = (nom) => [path.join(UPLOAD_DIR, `${nom}.jpg`), path.join(UPLOAD_DIR, `${nom}_m.jpg`)];
 const supprimerPhoto = (nom) => nom && fichiersPhoto(nom).forEach((f) => fs.rm(f, { force: true }, () => {}));
 
-// Limiteur simple en mémoire (suffisant pour une instance unique).
-function limiteur(max, fenetreMs) {
+// Quotas en mémoire par clé (suffisant pour une instance unique).
+function quota(max, fenetreMs) {
   const hits = new Map();
   setInterval(() => hits.clear(), fenetreMs).unref();
-  return (req, res, next) => {
-    const n = (hits.get(req.ip) || 0) + 1;
-    hits.set(req.ip, n);
-    if (n > max) return res.status(429).json({ erreur: 'Trop de requêtes. Réessayez plus tard.' });
-    next();
+  return (cle) => {
+    const n = (hits.get(cle) || 0) + 1;
+    hits.set(cle, n);
+    return n <= max;
   };
+}
+
+function limiteur(max, fenetreMs) {
+  const autorise = quota(max, fenetreMs);
+  return (req, res, next) =>
+    autorise(req.ip) ? next() : res.status(429).json({ erreur: 'Trop de requêtes. Réessayez plus tard.' });
+}
+
+// ---------- Géographie ----------
+const arrondir = (x) => Math.round(x * 1000) / 1000; // ~110 m : protège la position exacte
+
+function position(lat, lng) {
+  lat = Number(lat); lng = Number(lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < ZONE.latMin || lat > ZONE.latMax || lng < ZONE.lngMin || lng > ZONE.lngMax) return null;
+  return { lat: arrondir(lat), lng: arrondir(lng) };
+}
+
+function distanceKm(a, b) {
+  const rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad;
+  const dLng = (b.lng - a.lng) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLng / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
+// Rectangle englobant un cercle : préfiltre rapide par index avant le calcul exact.
+function boite({ lat, lng }, km) {
+  const dLat = km / 111;
+  const dLng = km / (111 * Math.cos((lat * Math.PI) / 180));
+  return [lat - dLat, lat + dLat, lng - dLng, lng + dLng];
+}
+
+// ---------- Alertes push ----------
+const quotaDiffusion = quota(3, 24 * 60 * 60 * 1000); // 3 alertes de zone par jour et par IP
+
+function hotePushAutorise(endpoint) {
+  try {
+    const u = new URL(endpoint);
+    return u.protocol === 'https:' && PUSH_HOSTS.some((h) => (h.startsWith('.') ? u.hostname.endsWith(h) : u.hostname === h));
+  } catch { return false; }
+}
+
+function destinataires(a) {
+  const max = RAYONS_KM.at(-1);
+  const proches = new Map();
+  for (const s of db.prepare('SELECT * FROM abonnements WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?').all(...boite(a, max))) {
+    if (!s.types.split(',').includes(a.type)) continue;
+    const d = distanceKm(a, s);
+    if (d > s.rayon_km) continue;
+    // Un appareil abonné à plusieurs zones ne reçoit qu'une notification.
+    if (!proches.has(s.endpoint) || proches.get(s.endpoint).d > d) proches.set(s.endpoint, { s, d });
+  }
+  return [...proches.values()];
+}
+
+async function diffuser(a, liste) {
+  const titres = {
+    personne: a.statut === 'perdu' ? '🚨 Personne disparue' : '🙋 Personne trouvée',
+    animal: a.statut === 'perdu' ? '🐾 Animal perdu' : '🐾 Animal trouvé',
+    objet: a.statut === 'perdu' ? '📦 Objet perdu' : '📦 Objet trouvé',
+  };
+  const supprimer = db.prepare('DELETE FROM abonnements WHERE endpoint = ?');
+  for (let i = 0; i < liste.length; i += 50) {
+    await Promise.allSettled(liste.slice(i, i + 50).map(async ({ s, d }) => {
+      const payload = JSON.stringify({
+        title: `${titres[a.type]} — ${a.ville}`,
+        body: `${a.titre}${d < 1 ? ' · à moins d\'1 km' : ` · à ${Math.round(d)} km`} de votre zone « ${s.zone} »`,
+        url: `/avis/${a.id}`,
+        tag: `avis-${a.id}`,
+        image: a.photo ? `/uploads/${a.photo}.jpg` : undefined,
+      });
+      try {
+        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, {
+          TTL: 24 * 60 * 60,
+          urgency: a.type === 'personne' && a.statut === 'perdu' ? 'high' : 'normal',
+          timeout: 10_000,
+        });
+      } catch (err) {
+        // 404/410 : l'abonnement n'existe plus côté navigateur.
+        if (err.statusCode === 404 || err.statusCode === 410) supprimer.run(s.endpoint);
+        else console.error('push', err.statusCode || err.message);
+      }
+    }));
+  }
 }
 
 const echapperHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -124,7 +248,7 @@ app.use((req, res, next) => {
       "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'Permissions-Policy': 'geolocation=(), camera=(self), microphone=()',
+    'Permissions-Policy': 'geolocation=(self), camera=(self), microphone=()',
     'Cross-Origin-Opener-Policy': 'same-origin',
   });
   if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -155,6 +279,12 @@ app.get('/api/avis', (req, res) => {
   where.push('resolu = ?'); params.push(resolu === '1' ? 1 : 0);
   if (TYPES.includes(type)) { where.push('type = ?'); params.push(type); }
   if (STATUTS.includes(statut)) { where.push('statut = ?'); params.push(statut); }
+  const centre = position(req.query.lat, req.query.lng);
+  if (centre) {
+    const km = RAYONS_KM.includes(Number(req.query.rayon)) ? Number(req.query.rayon) : 10;
+    where.push('lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?');
+    params.push(...boite(centre, km));
+  }
 
   if (typeof q === 'string' && q.trim()) {
     const like = '%' + q.trim().slice(0, 80).replace(/[\\%_]/g, (c) => '\\' + c) + '%';
@@ -177,7 +307,7 @@ app.get('/api/avis/:id', (req, res) => {
   res.json(row);
 });
 
-app.post('/api/avis', limiteur(10, 60 * 60 * 1000), (req, res) => {
+app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10, 60 * 60 * 1000), (req, res) => {
   const b = req.body || {};
   const champs = {
     type: TYPES.includes(b.type) ? b.type : undefined,
@@ -190,6 +320,7 @@ app.post('/api/avis', limiteur(10, 60 * 60 * 1000), (req, res) => {
     contact_nom: texte(b.contact_nom, { min: 2, max: 80 }),
     contact_tel: typeof b.contact_tel === 'string' && /^\+?[\d\s.-]{6,20}$/.test(b.contact_tel.trim()) ? b.contact_tel.trim() : undefined,
     age: b.age === '' || b.age == null ? null : Number.isInteger(Number(b.age)) && b.age >= 0 && b.age <= 130 ? Number(b.age) : undefined,
+    position: position(b.lat, b.lng) || undefined,
   };
 
   const invalides = Object.entries(champs).filter(([, v]) => v === undefined).map(([k]) => k);
@@ -212,11 +343,18 @@ app.post('/api/avis', limiteur(10, 60 * 60 * 1000), (req, res) => {
   const token = crypto.randomBytes(24).toString('base64url');
   try {
     const { lastInsertRowid } = db
-      .prepare(`INSERT INTO avis (type, statut, titre, description, age, ville, lieu, date_evenement, photo, contact_nom, contact_tel, token_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .prepare(`INSERT INTO avis (type, statut, titre, description, age, ville, lieu, date_evenement, photo, contact_nom, contact_tel, lat, lng, token_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(champs.type, champs.statut, champs.titre, champs.description, champs.age, champs.ville, champs.lieu,
-        champs.date_evenement, photo, champs.contact_nom, champs.contact_tel, sha256(token).toString('hex'));
-    res.status(201).json({ id: Number(lastInsertRowid), token });
+        champs.date_evenement, photo, champs.contact_nom, champs.contact_tel, champs.position.lat, champs.position.lng,
+        sha256(token).toString('hex'));
+    const avis = stmt.avisVisible.get(Number(lastInsertRowid));
+    // Le quota ne compte que les publications qui alertent réellement quelqu'un.
+    let liste = destinataires(avis);
+    if (liste.length && !quotaDiffusion(req.ip)) liste = [];
+    res.status(201).json({ id: avis.id, token, alertes: liste.length });
+    // Envoi en arrière-plan : la publication ne dépend pas des services push.
+    if (liste.length) diffuser(avis, liste).catch((err) => console.error('diffusion', err));
   } catch (err) {
     supprimerPhoto(photo);
     throw err;
@@ -243,6 +381,46 @@ app.post('/api/avis/:id/signaler', limiteur(20, 60 * 60 * 1000), (req, res) => {
   if (!stmt.avisPrive.get(id)) return res.status(404).json({ erreur: 'Avis introuvable.' });
   const { changes } = db.prepare('INSERT OR IGNORE INTO signalements (avis_id, ip_hash) VALUES (?, ?)').run(id, sha256(req.ip).toString('hex'));
   if (changes) db.prepare('UPDATE avis SET signalements = signalements + 1 WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+// ---------- Abonnements aux alertes de zone ----------
+app.get('/api/alertes/cle', (req, res) => res.json({ cle: VAPID.publicKey, rayons: RAYONS_KM }));
+
+const endpointValide = (e) => typeof e === 'string' && e.length <= 1000 && hotePushAutorise(e);
+
+app.post('/api/alertes', limiteur(20, 60 * 60 * 1000), (req, res) => {
+  const { abonnement: sub, lat, lng, rayon, types, zone } = req.body || {};
+  const pos = position(lat, lng);
+  const typesOk = Array.isArray(types) ? [...new Set(types)].filter((t) => TYPES.includes(t)) : [];
+  const zoneOk = texte(zone, { min: 2, max: 80 });
+  const cleOk = (k, max) => typeof k === 'string' && /^[A-Za-z0-9_-]+={0,2}$/.test(k) && k.length <= max;
+  if (!sub || !endpointValide(sub.endpoint) || !cleOk(sub.keys?.p256dh, 200) || !cleOk(sub.keys?.auth, 100)) {
+    return res.status(400).json({ erreur: 'Navigateur non compatible avec les alertes.' });
+  }
+  if (!pos || !RAYONS_KM.includes(Number(rayon)) || !typesOk.length || !zoneOk) {
+    return res.status(400).json({ erreur: 'Zone ou options invalides.' });
+  }
+  const { n } = db.prepare('SELECT COUNT(*) AS n FROM abonnements WHERE endpoint = ?').get(sub.endpoint);
+  if (n >= MAX_ZONES_PAR_APPAREIL) return res.status(409).json({ erreur: `${MAX_ZONES_PAR_APPAREIL} zones maximum par appareil.` });
+  db.prepare(`INSERT INTO abonnements (endpoint, p256dh, auth, lat, lng, rayon_km, types, zone) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (endpoint, lat, lng) DO UPDATE SET rayon_km = excluded.rayon_km, types = excluded.types, zone = excluded.zone,
+              p256dh = excluded.p256dh, auth = excluded.auth`)
+    .run(sub.endpoint, sub.keys.p256dh, sub.keys.auth, pos.lat, pos.lng, Number(rayon), typesOk.join(','), zoneOk);
+  res.status(201).json({ ok: true });
+});
+
+// L'endpoint (connu seulement du navigateur abonné) sert de preuve de propriété ; jamais dans l'URL.
+app.post('/api/alertes/mes-zones', limiteur(60, 60 * 1000), (req, res) => {
+  if (!endpointValide(req.body?.endpoint)) return res.json([]);
+  res.json(db.prepare('SELECT id, zone, rayon_km, types FROM abonnements WHERE endpoint = ? ORDER BY id').all(req.body.endpoint));
+});
+
+app.post('/api/alertes/supprimer', limiteur(60, 60 * 1000), (req, res) => {
+  const { endpoint, id } = req.body || {};
+  if (!endpointValide(endpoint)) return res.status(400).json({ erreur: 'Requête invalide.' });
+  if (id == null) db.prepare('DELETE FROM abonnements WHERE endpoint = ?').run(endpoint);
+  else db.prepare('DELETE FROM abonnements WHERE endpoint = ? AND id = ?').run(endpoint, Number(id) || 0);
   res.json({ ok: true });
 });
 
