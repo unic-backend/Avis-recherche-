@@ -239,6 +239,91 @@ test('anti-abus : 3 alertes de zone par jour et par IP', async () => {
   assert.ok(bloquee.id > 0, "l'avis est publié même sans alerte");
 });
 
+test('autorités : création par l\'admin, connexion, session', async () => {
+  const A = { 'X-Admin': ADMIN };
+  const org = { nom: 'Commissariat de Médina', type: 'police', telephone: '33 800 00 00', identifiant: 'police.medina',
+    zone: 'Médina, Dakar', lat: 14.6805, lng: -17.45, rayon: 5 };
+  assert.equal((await req('POST', '/api/admin/organisations', { body: org })).status, 403, 'admin requis');
+  const bad = await req('POST', '/api/admin/organisations', { body: { ...org, type: 'armee', rayon: 7 }, headers: A });
+  assert.deepEqual(bad.data.champs.sort(), ['rayon', 'type']);
+  const cree = await req('POST', '/api/admin/organisations', { body: org, headers: A });
+  assert.equal(cree.status, 201);
+  assert.ok(cree.data.motdepasse.length >= 16);
+  assert.equal((await req('POST', '/api/admin/organisations', { body: org, headers: A })).status, 409);
+
+  assert.equal((await req('POST', '/api/pro/connexion', { body: { identifiant: 'police.medina', motdepasse: 'faux' } })).status, 401);
+  assert.equal((await req('POST', '/api/pro/connexion', { body: { identifiant: 'inconnu', motdepasse: 'x' } })).status, 401);
+  const ok = await req('POST', '/api/pro/connexion', { body: { identifiant: 'POLICE.medina ', motdepasse: cree.data.motdepasse } });
+  assert.equal(ok.status, 200);
+  const cookie = ok.headers.get('set-cookie');
+  assert.match(cookie, /HttpOnly/i);
+  assert.match(cookie, /SameSite=Strict/i);
+  globalThis.policeCookie = cookie.split(';')[0];
+  globalThis.policeId = cree.data.id;
+  assert.equal((await req('GET', '/api/pro/moi')).data, null);
+  assert.equal((await req('GET', '/api/pro/moi', { headers: { Cookie: policeCookie } })).data.nom, 'Commissariat de Médina');
+});
+
+test('autorités : tableau de bord limité à la zone, disparitions en premier', async () => {
+  const C = { Cookie: policeCookie };
+  const objet = await creer({ type: 'objet', titre: 'Portefeuille Médina', age: '', lat: 14.681, lng: -17.449 });
+  const enfant = await creer({ titre: 'Enfant perdu Fass', lat: 14.688, lng: -17.448 });
+  const { data } = await req('GET', '/api/pro/avis', { headers: C });
+  const ids = data.map((a) => a.id);
+  assert.ok(ids.includes(objet.id) && ids.includes(enfant.id));
+  assert.ok(!data.some((a) => a.titre === 'Vélo à Ziguinchor'), 'hors zone exclu');
+  assert.ok(ids.indexOf(enfant.id) < ids.indexOf(objet.id), 'personnes disparues en premier');
+  globalThis.enfantId = enfant.id;
+});
+
+test('autorités : suivi officiel public, masquage et retrouvé', async () => {
+  const C = { Cookie: policeCookie };
+  const id = enfantId;
+  assert.equal((await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'pris_en_charge' } })).status, 401);
+  assert.equal((await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'pirater' }, headers: C })).status, 400);
+  assert.equal((await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'pris_en_charge', message: 'Équipe sur place.' }, headers: C })).status, 201);
+  const pub = (await req('GET', `/api/avis/${id}`)).data;
+  assert.equal(pub.suivi, 'pris_en_charge');
+  assert.deepEqual(pub.suivis.map((s) => [s.action, s.org_nom, s.message]), [['pris_en_charge', 'Commissariat de Médina', 'Équipe sur place.']]);
+
+  // Masquer exige un motif, cache l'avis au public, et remonte en modération.
+  const faux = await creer({ titre: 'Avis douteux' });
+  assert.equal((await req('POST', `/api/pro/avis/${faux.id}/suivi`, { body: { action: 'masque' }, headers: C })).status, 400);
+  await req('POST', `/api/pro/avis/${faux.id}/suivi`, { body: { action: 'masque', message: 'Famille jointe : faux avis.' }, headers: C });
+  assert.equal((await req('GET', `/api/avis/${faux.id}`)).status, 404);
+  const mod = await req('GET', '/api/admin/signales', { headers: { 'X-Admin': ADMIN } });
+  assert.equal(mod.data.find((a) => a.id === faux.id)?.masque, 1);
+  await req('POST', `/api/admin/avis/${faux.id}/valider`, { body: {}, headers: { 'X-Admin': ADMIN } });
+  assert.equal((await req('GET', `/api/avis/${faux.id}`)).status, 200, 'admin peut rétablir');
+
+  await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'retrouve', message: 'Remis à sa mère.' }, headers: C });
+  assert.equal((await req('GET', `/api/avis/${id}`)).data.resolu, 1);
+});
+
+test('autorités : export CSV protégé contre les formules', async () => {
+  const C = { Cookie: policeCookie };
+  await creer({ titre: '=HYPERLINK("http://x")', lat: 14.682, lng: -17.45 });
+  const r = await req('GET', '/api/pro/avis.csv', { headers: C });
+  assert.match(r.headers.get('content-type'), /text\/csv/);
+  assert.ok(r.data.includes(`"'=HYPERLINK(""http://x"")"`));
+  assert.equal((await req('GET', '/api/pro/avis.csv')).status, 401);
+});
+
+test('autorités : publication officielle, annuaire, désactivation', async () => {
+  const C = { Cookie: policeCookie };
+  const r = await req('POST', '/api/avis', { body: avisValide({ titre: 'Homme non identifié admis' }), headers: C });
+  assert.equal(r.status, 201);
+  assert.equal((await req('GET', `/api/avis/${r.data.id}`)).data.org_nom, 'Commissariat de Médina');
+  const annuaire = await req('GET', '/api/partenaires');
+  assert.deepEqual(annuaire.data.map((o) => o.nom), ['Commissariat de Médina']);
+  assert.equal(annuaire.data[0].identifiant, undefined, 'aucune donnée de connexion publique');
+
+  await req('POST', `/api/admin/organisations/${policeId}`, { body: { actif: false }, headers: { 'X-Admin': ADMIN } });
+  assert.equal((await req('GET', '/api/pro/moi', { headers: C })).data, null, 'session coupée');
+  assert.equal((await req('GET', '/api/pro/avis', { headers: C })).status, 401);
+  assert.equal((await req('GET', '/api/partenaires')).data.length, 0);
+});
+
 test('limite anti-spam des publications', async () => {
   let r;
   for (let i = 0; i < 32; i++) r = await req('POST', '/api/avis', { body: avisValide() });

@@ -12,6 +12,11 @@ personnes disparues, animaux et objets perdus ou trouvés.
 - Lien de gestion secret : marquer comme résolu, supprimer.
 - Signalement d'abus : avis masqué après 3 signalements, page de modération `/#/admin` pour valider (protège contre les faux signalements) ou supprimer.
 - **Alertes géographiques** : chaque habitant choisit son quartier (liste nationale ou GPS), un rayon (1 à 50 km) et des catégories. Un nouvel avis envoie une notification push aux abonnés proches (ex. enfant perdu à Gueule Tapée → Médina, Fass, Colobane, Fann…). Anti-abus : 3 alertes de zone par jour et par IP.
+- **Espace autorités** (`/#/pro`) pour Police nationale, Gendarmerie nationale, hôpitaux, protection de l'enfance et associations :
+  comptes créés uniquement par l'admin après vérification, tableau de bord de leur zone (disparitions en premier),
+  suivi officiel public (pris en charge, vérifié, information, retrouvé), masquage des faux avis avec motif,
+  publication d'avis officiels (badge ✓), export tableur, alertes de zone.
+- Page publique « Urgences et partenaires » : 17, 18, 1515, 116 et annuaire des organisations.
 - Filtre « Près de moi » et lien « Voir sur la carte ».
 - Lien partagé `/avis/123` : aperçu avec titre et photo dans WhatsApp, Facebook…
 - Photos légères : miniature ~60 Ko pour la liste, grande photo pour le détail.
@@ -25,7 +30,7 @@ Prérequis : Node.js 22.13 ou plus récent.
 ```bash
 npm install
 npm start          # http://localhost:3000
-npm test           # 17 tests automatisés (API + alertes)
+npm test           # 22 tests automatisés (API, alertes, autorités)
 ```
 
 ## Configuration
@@ -44,7 +49,8 @@ npm test           # 17 tests automatisés (API + alertes)
 
 - Servir en HTTPS (obligatoire pour la PWA et le partage).
 - Monter `DATA_DIR` sur un disque persistant et le sauvegarder.
-- Définir `ADMIN_TOKEN` (ex. `openssl rand -base64 32`).
+- Définir `ADMIN_TOKEN` (ex. `openssl rand -base64 32`). Page admin : `/#/admin` (signalements + accès des autorités).
+- Vérifier les numéros d'urgence affichés (`URGENCES` dans `public/app.js`) avant le lancement.
 - Surveillance : `GET /healthz`.
 - Sauvegarder `vapid.json` : le perdre désabonne tout le monde.
 - iPhone : alertes disponibles seulement si l'appli est ajoutée à l'écran d'accueil (iOS 16.4+).

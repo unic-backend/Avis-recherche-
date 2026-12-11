@@ -1,6 +1,6 @@
 'use strict';
 // Incrémenter VERSION à chaque déploiement pour renouveler le cache.
-const VERSION = 'v3';
+const VERSION = 'v4';
 const SHELL = `shell-${VERSION}`;
 const RUNTIME = `runtime-${VERSION}`;
 const MAX_RUNTIME = 120; // entrées max (avis + photos) pour ne pas saturer le téléphone
@@ -44,8 +44,8 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== location.origin) return;
 
-  // Modération : jamais en cache.
-  if (url.pathname.startsWith('/api/admin')) return;
+  // Modération et espace autorités : jamais en cache (données sensibles, toujours à jour).
+  if (url.pathname.startsWith('/api/admin') || url.pathname.startsWith('/api/pro')) return;
 
   // API : réseau d'abord ; les recherches tapées ne sont pas gardées.
   if (url.pathname.startsWith('/api/')) {
