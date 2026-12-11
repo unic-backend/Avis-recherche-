@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const webpush = require('web-push');
+const vision = require('./vision');
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -20,6 +21,8 @@ const ORG_TYPES = ['police', 'gendarmerie', 'hopital', 'enfance', 'association']
 const ORG_RAYONS_KM = [5, 10, 25, 50, 100]; // null = compétence nationale
 const SUIVI_ACTIONS = ['pris_en_charge', 'verifie', 'info', 'retrouve', 'masque'];
 const SESSION_HEURES = 12;
+const SEUIL_RESSEMBLANCE = 0.6;       // en dessous : photos sans rapport
+const SEUIL_ALERTE_OBJET = 0.75;      // au-dessus : on prévient le propriétaire d'un objet perdu
 const MAX_ZONES_PAR_APPAREIL = 5;
 // Sénégal (avec une marge) : toute position hors de cette zone est refusée.
 const ZONE = { latMin: 12.2, latMax: 16.8, lngMin: -17.6, lngMax: -11.3 };
@@ -106,12 +109,39 @@ db.exec(`
     cree_le TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_suivis_avis ON suivis (avis_id);
+  CREATE TABLE IF NOT EXISTS temoignages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    avis_id INTEGER NOT NULL REFERENCES avis(id) ON DELETE CASCADE,
+    message TEXT NOT NULL,
+    contact TEXT,
+    cree_le TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_temoignages_avis ON temoignages (avis_id);
+  CREATE TABLE IF NOT EXISTS suivi_famille (
+    avis_id INTEGER NOT NULL REFERENCES avis(id) ON DELETE CASCADE,
+    endpoint TEXT NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    PRIMARY KEY (avis_id, endpoint)
+  );
+  CREATE TABLE IF NOT EXISTS rapprochements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    perdu_id INTEGER NOT NULL REFERENCES avis(id) ON DELETE CASCADE,
+    trouve_id INTEGER NOT NULL REFERENCES avis(id) ON DELETE CASCADE,
+    org_id INTEGER REFERENCES organisations(id),
+    cree_le TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS empreintes (
+    avis_id INTEGER PRIMARY KEY REFERENCES avis(id) ON DELETE CASCADE,
+    vecteur BLOB NOT NULL
+  );
 `);
 
 // Migrations : colonnes ajoutées après la première version.
 const colonnes = new Set(db.prepare('PRAGMA table_info(avis)').all().map((c) => c.name));
 for (const [nom, def] of [['protege', 'INTEGER NOT NULL DEFAULT 0'], ['lat', 'REAL'], ['lng', 'REAL'],
-  ['masque', 'INTEGER NOT NULL DEFAULT 0'], ['org_id', 'INTEGER']]) {
+  ['masque', 'INTEGER NOT NULL DEFAULT 0'], ['org_id', 'INTEGER'], ['sexe', 'TEXT'], ['taille_cm', 'INTEGER'],
+  ['vetements', 'TEXT'], ['contact_public', 'INTEGER NOT NULL DEFAULT 1']]) {
   if (!colonnes.has(nom)) db.exec(`ALTER TABLE avis ADD COLUMN ${nom} ${def}`);
 }
 db.exec('CREATE INDEX IF NOT EXISTS idx_avis_pos ON avis (lat, lng)');
@@ -131,15 +161,25 @@ webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:alertes@example.org
 
 // Un avis validé par l'admin (protege = 1) ne peut plus être masqué par des signalements.
 // Un avis masqué par une autorité ne s'affiche plus, même s'il était protégé.
-const VISIBLE = `(masque = 0 AND (signalements < ${REPORTS_TO_HIDE} OR protege = 1))`;
-const PUBLIC_COLS = `avis.id, type, statut, titre, description, age, ville, lieu, date_evenement,
-  photo, contact_nom, contact_tel, resolu, lat, lng, avis.cree_le,
+// Protection des personnes : un signalement de personne trouvée, ou une recherche de personne
+// close, n'est jamais public (photo et coordonnées réservées aux autorités, à l'admin et à la famille).
+const PRIVE = `(type = 'personne' AND (statut = 'trouve' OR resolu = 1))`;
+const VISIBLE = `(masque = 0 AND NOT ${PRIVE} AND (signalements < ${REPORTS_TO_HIDE} OR protege = 1))`;
+// Colonnes publiques : le téléphone n'apparaît que si la famille l'a accepté.
+const PUBLIC_COLS = `avis.id, type, statut, titre, description, age, sexe, taille_cm, vetements, ville, lieu, date_evenement,
+  photo, contact_nom, CASE WHEN contact_public = 1 THEN contact_tel END AS contact_tel, contact_public,
+  resolu, lat, lng, avis.cree_le,
   (SELECT o.nom FROM organisations o WHERE o.id = avis.org_id) AS org_nom,
   (SELECT o.type FROM organisations o WHERE o.id = avis.org_id) AS org_type,
   (SELECT s.action FROM suivis s WHERE s.avis_id = avis.id AND s.action != 'masque' ORDER BY s.id DESC LIMIT 1) AS suivi`;
 
+// Colonnes complètes (autorités, admin, famille) : téléphone toujours présent.
+const ALL_COLS = PUBLIC_COLS.replace('CASE WHEN contact_public = 1 THEN contact_tel END AS contact_tel', 'contact_tel')
+  + `, (${PRIVE}) AS prive`;
+
 const stmt = {
   avisVisible: db.prepare(`SELECT ${PUBLIC_COLS} FROM avis WHERE id = ? AND ${VISIBLE}`),
+  avisComplet: db.prepare(`SELECT ${ALL_COLS}, masque, signalements FROM avis WHERE id = ?`),
   avisPrive: db.prepare('SELECT id, photo, token_hash FROM avis WHERE id = ?'),
   supprimer: db.prepare('DELETE FROM avis WHERE id = ?'),
 };
@@ -228,7 +268,30 @@ function hotePushAutorise(endpoint) {
   } catch { return false; }
 }
 
+// Envoie une notification ; supprime l'abonnement s'il n'existe plus côté navigateur (404/410).
+async function envoyerPush(sub, payload, urgency = 'normal') {
+  try {
+    await webpush.sendNotification({ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } }, JSON.stringify(payload), {
+      TTL: 24 * 60 * 60, urgency, timeout: 10_000,
+    });
+  } catch (err) {
+    if (err.statusCode === 404 || err.statusCode === 410) {
+      db.prepare('DELETE FROM abonnements WHERE endpoint = ?').run(sub.endpoint);
+      db.prepare('DELETE FROM suivi_famille WHERE endpoint = ?').run(sub.endpoint);
+    } else console.error('push', err.statusCode || err.message);
+  }
+}
+
+// Prévient les appareils de la famille qui suivent cet avis (témoignage, suivi officiel, rapprochement…).
+function notifierFamille(avisId, payload, urgency = 'high') {
+  const subs = db.prepare('SELECT * FROM suivi_famille WHERE avis_id = ?').all(avisId);
+  Promise.allSettled(subs.map((s) => envoyerPush(s, { url: `/#/avis/${avisId}`, tag: `famille-${avisId}`, ...payload }, urgency)))
+    .catch(() => {});
+  return subs.length;
+}
+
 function destinataires(a) {
+  if (a.prive) return []; // jamais d'alerte publique pour une personne trouvée
   const max = RAYONS_KM.at(-1);
   const proches = new Map();
   for (const s of db.prepare('SELECT * FROM abonnements WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?').all(...boite(a, max))) {
@@ -247,29 +310,109 @@ async function diffuser(a, liste) {
     animal: a.statut === 'perdu' ? '🐾 Animal perdu' : '🐾 Animal trouvé',
     objet: a.statut === 'perdu' ? '📦 Objet perdu' : '📦 Objet trouvé',
   };
-  const supprimer = db.prepare('DELETE FROM abonnements WHERE endpoint = ?');
+  const urgence = a.type === 'personne' && a.statut === 'perdu' ? 'high' : 'normal';
   for (let i = 0; i < liste.length; i += 50) {
-    await Promise.allSettled(liste.slice(i, i + 50).map(async ({ s, d }) => {
-      const payload = JSON.stringify({
-        title: `${titres[a.type]} — ${a.ville}`,
-        body: `${a.titre}${d < 1 ? ' · à moins d\'1 km' : ` · à ${Math.round(d)} km`} de votre zone « ${s.zone} »`,
-        url: `/avis/${a.id}`,
-        tag: `avis-${a.id}`,
-        image: a.photo ? `/uploads/${a.photo}.jpg` : undefined,
-      });
-      try {
-        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, payload, {
-          TTL: 24 * 60 * 60,
-          urgency: a.type === 'personne' && a.statut === 'perdu' ? 'high' : 'normal',
-          timeout: 10_000,
-        });
-      } catch (err) {
-        // 404/410 : l'abonnement n'existe plus côté navigateur.
-        if (err.statusCode === 404 || err.statusCode === 410) supprimer.run(s.endpoint);
-        else console.error('push', err.statusCode || err.message);
-      }
-    }));
+    await Promise.allSettled(liste.slice(i, i + 50).map(({ s, d }) => envoyerPush(s, {
+      title: `${titres[a.type]} — ${a.ville}`,
+      body: `${a.titre}${d < 1 ? ' · à moins d\'1 km' : ` · à ${Math.round(d)} km`} de votre zone « ${s.zone} »`,
+      url: `/avis/${a.id}`,
+      tag: `avis-${a.id}`,
+      image: a.photo ? `/uploads/${a.photo}.jpg` : undefined,
+    }, urgence)));
   }
+}
+
+// ---------- Recherche visuelle (objets et animaux) ----------
+const TYPES_VISUELS = ['objet', 'animal'];
+
+// Calcule l'empreinte de la photo, puis prévient les propriétaires d'objets perdus qui ressemblent à un objet trouvé.
+async function indexerPhoto(a) {
+  const v = await vision.empreinte(fs.readFileSync(fichiersPhoto(a.photo)[1]));
+  db.prepare('INSERT OR REPLACE INTO empreintes (avis_id, vecteur) VALUES (?, ?)').run(a.id, vision.versBlob(v));
+  if (a.statut !== 'trouve') return;
+  for (const r of ressemblances(v, { type: a.type, statut: 'perdu', exclure: a.id })) {
+    if (r.score < SEUIL_ALERTE_OBJET) break;
+    notifierFamille(r.id, {
+      title: a.type === 'animal' ? '🐾 Un animal qui ressemble au vôtre a été trouvé' : '📦 Un objet qui ressemble au vôtre a été trouvé',
+      body: `${a.titre} — ${a.ville}. Vérifiez la photo.`,
+      url: `/avis/${a.id}`,
+      tag: `ressemblance-${r.id}-${a.id}`,
+    }, 'normal');
+  }
+}
+
+function ressemblances(v, { type, statut, exclure = 0, limite = 12 }) {
+  const where = [VISIBLE, 'resolu = 0', 'avis.id != ?'];
+  const params = [exclure];
+  if (TYPES_VISUELS.includes(type)) { where.push('type = ?'); params.push(type); } else where.push(`type IN ('objet','animal')`);
+  if (STATUTS.includes(statut)) { where.push('statut = ?'); params.push(statut); }
+  const rows = db.prepare(`SELECT ${PUBLIC_COLS}, e.vecteur FROM avis JOIN empreintes e ON e.avis_id = avis.id
+    WHERE ${where.join(' AND ')}`).all(...params);
+  return rows
+    .map(({ vecteur, ...a }) => ({ ...a, score: vision.similarite(v, vision.depuisBlob(vecteur)) }))
+    .filter((a) => a.score >= SEUIL_RESSEMBLANCE)
+    .sort((x, y) => y.score - x.score)
+    .slice(0, limite);
+}
+
+// ---------- Rapprochement personnes trouvées ↔ disparues ----------
+// Score sur 100 : sexe, âge, taille, distance et dates compatibles. Les incompatibilités nettes excluent.
+function candidats(t, limite = 5) {
+  const where = [`type = 'personne'`, `statut = 'perdu'`, 'resolu = 0', 'masque = 0'];
+  const params = [];
+  if (t.lat != null) { where.push('lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?'); params.push(...boite(t, 150)); }
+  const jour = (d) => Date.parse(String(d).slice(0, 10)) / 864e5;
+  return db.prepare(`SELECT ${ALL_COLS} FROM avis WHERE ${where.join(' AND ')} LIMIT 2000`).all(...params)
+    .map((p) => {
+      let score = 0;
+      if (t.sexe && p.sexe) { if (t.sexe !== p.sexe) return null; score += 25; }
+      if (t.age != null && p.age != null) {
+        const ecart = Math.abs(t.age - p.age);
+        if (ecart > 8) return null;
+        score += 25 * (1 - ecart / 8);
+      }
+      if (t.taille_cm && p.taille_cm) {
+        const ecart = Math.abs(t.taille_cm - p.taille_cm);
+        if (ecart > 25) return null;
+        score += 10 * Math.max(0, 1 - ecart / 15);
+      }
+      const km = t.lat != null && p.lat != null ? distanceKm(t, p) : null;
+      if (km != null) score += 25 * Math.max(0, 1 - km / 100);
+      const jours = jour(t.date_evenement) - jour(p.date_evenement);
+      if (jours < -2) return null; // trouvé avant d'avoir disparu
+      score += 15 * Math.max(0, 1 - jours / 180);
+      return { ...p, score: Math.round(score), distance_km: km == null ? null : Math.round(km * 10) / 10 };
+    })
+    .filter(Boolean)
+    .sort((x, y) => y.score - x.score)
+    .slice(0, limite);
+}
+
+// Personnes trouvées en attente (dans une zone, ou partout) avec leurs disparitions candidates.
+function aRapprocher(org) {
+  const where = [`type = 'personne'`, `statut = 'trouve'`, 'resolu = 0', 'masque = 0'];
+  const params = [];
+  if (org?.rayon_km) { where.push('lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?'); params.push(...boite(org, org.rayon_km)); }
+  return db.prepare(`SELECT ${ALL_COLS} FROM avis WHERE ${where.join(' AND ')} ORDER BY avis.cree_le DESC LIMIT 100`).all(...params)
+    .filter((t) => !org?.rayon_km || distanceKm(org, t) <= org.rayon_km)
+    .map((t) => ({ ...t, candidats: candidats(t) }));
+}
+
+function confirmerRapprochement(perduId, trouveId, org) {
+  const p = stmt.avisComplet.get(perduId);
+  const t = stmt.avisComplet.get(trouveId);
+  if (!p || !t || p.type !== 'personne' || t.type !== 'personne' || p.statut !== 'perdu' || t.statut !== 'trouve') return false;
+  db.prepare('INSERT INTO rapprochements (perdu_id, trouve_id, org_id) VALUES (?, ?, ?)').run(p.id, t.id, org?.id ?? null);
+  db.prepare('UPDATE avis SET resolu = 1, protege = 1 WHERE id IN (?, ?)').run(p.id, t.id);
+  if (org) {
+    db.prepare(`INSERT INTO suivis (avis_id, org_id, action, message) VALUES (?, ?, 'retrouve', ?)`)
+      .run(p.id, org.id, `Personne retrouvée (rapprochement confirmé). Contact : ${org.nom}, ${org.telephone}.`);
+  }
+  notifierFamille(p.id, {
+    title: '🎉 Votre proche a été retrouvé(e)',
+    body: org ? `Contactez ${org.nom} au ${org.telephone}.` : 'Contactez la police au 17 pour les démarches.',
+  });
+  return true;
 }
 
 const echapperHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -352,9 +495,19 @@ app.get('/api/avis', (req, res) => {
   res.json({ avis: rows.slice(0, parPage), suivant: rows.length > parPage });
 });
 
+// Accès complet : autorité connectée, administrateur, ou famille (code de gestion).
+function accesComplet(req, id) {
+  if (req.org || egalSecret(ADMIN_TOKEN, req.get('X-Admin'))) return true;
+  const t = req.get('X-Token');
+  return !!t && tokenValide(stmt.avisPrive.get(id), t);
+}
+
 app.get('/api/avis/:id', (req, res) => {
-  const row = stmt.avisVisible.get(Number(req.params.id) || 0);
+  const id = Number(req.params.id) || 0;
+  const complet = accesComplet(req, id);
+  const row = complet ? stmt.avisComplet.get(id) : stmt.avisVisible.get(id);
   if (!row) return res.status(404).json({ erreur: 'Avis introuvable.' });
+  if (complet) row.nb_temoignages = db.prepare('SELECT COUNT(*) AS n FROM temoignages WHERE avis_id = ?').get(id).n;
   row.suivis = db.prepare(`SELECT s.action, s.message, s.cree_le, o.nom AS org_nom, o.type AS org_type
     FROM suivis s JOIN organisations o ON o.id = s.org_id
     WHERE s.avis_id = ? AND s.action != 'masque' ORDER BY s.id`).all(row.id);
@@ -375,6 +528,11 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
     contact_tel: typeof b.contact_tel === 'string' && /^\+?[\d\s.-]{6,20}$/.test(b.contact_tel.trim()) ? b.contact_tel.trim() : undefined,
     age: b.age === '' || b.age == null ? null : Number.isInteger(Number(b.age)) && b.age >= 0 && b.age <= 130 ? Number(b.age) : undefined,
     position: position(b.lat, b.lng) || undefined,
+    sexe: b.sexe == null || b.sexe === '' ? null : ['F', 'M'].includes(b.sexe) ? b.sexe : undefined,
+    taille_cm: b.taille_cm == null || b.taille_cm === '' ? null
+      : Number.isInteger(Number(b.taille_cm)) && b.taille_cm >= 30 && b.taille_cm <= 230 ? Number(b.taille_cm) : undefined,
+    vetements: texte(b.vetements, { max: 500 }),
+    contact_public: b.contact_public === false || b.contact_public === '0' ? 0 : 1,
   };
 
   const invalides = Object.entries(champs).filter(([, v]) => v === undefined).map(([k]) => k);
@@ -397,18 +555,21 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
   const token = crypto.randomBytes(24).toString('base64url');
   try {
     const { lastInsertRowid } = db
-      .prepare(`INSERT INTO avis (type, statut, titre, description, age, ville, lieu, date_evenement, photo, contact_nom, contact_tel, lat, lng, token_hash, org_id, protege)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .prepare(`INSERT INTO avis (type, statut, titre, description, age, ville, lieu, date_evenement, photo, contact_nom, contact_tel,
+                  lat, lng, token_hash, org_id, protege, sexe, taille_cm, vetements, contact_public)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(champs.type, champs.statut, champs.titre, champs.description, champs.age, champs.ville, champs.lieu,
         champs.date_evenement, photo, champs.contact_nom, champs.contact_tel, champs.position.lat, champs.position.lng,
-        sha256(token).toString('hex'), req.org?.id ?? null, req.org ? 1 : 0);
-    const avis = stmt.avisVisible.get(Number(lastInsertRowid));
+        sha256(token).toString('hex'), req.org?.id ?? null, req.org ? 1 : 0,
+        champs.sexe, champs.taille_cm, champs.vetements, champs.contact_public);
+    const avis = stmt.avisComplet.get(Number(lastInsertRowid));
     // Le quota ne compte que les publications qui alertent réellement quelqu'un.
     let liste = destinataires(avis);
     if (liste.length && !req.org && !quotaDiffusion(req.ip)) liste = [];
-    res.status(201).json({ id: avis.id, token, alertes: liste.length });
-    // Envoi en arrière-plan : la publication ne dépend pas des services push.
+    res.status(201).json({ id: avis.id, token, alertes: liste.length, prive: !!avis.prive });
+    // Envoi et analyse en arrière-plan : la publication ne dépend ni des services push ni de la vision.
     if (liste.length) diffuser(avis, liste).catch((err) => console.error('diffusion', err));
+    if (photo && TYPES_VISUELS.includes(avis.type)) indexerPhoto(avis).catch((err) => console.error('vision', err.message));
   } catch (err) {
     supprimerPhoto(photo);
     throw err;
@@ -428,6 +589,54 @@ app.delete('/api/avis/:id', limiteur(30, 60 * 1000), (req, res) => {
   stmt.supprimer.run(row.id);
   supprimerPhoto(row.photo);
   res.json({ ok: true });
+});
+
+// ---------- Contact sécurisé : témoignages ----------
+// Un témoin écrit via la plateforme : la famille et les autorités le lisent, sans que le numéro soit exposé.
+app.post('/api/avis/:id/temoignages', limiteur(10, 60 * 60 * 1000), (req, res) => {
+  const a = stmt.avisVisible.get(Number(req.params.id) || 0);
+  if (!a) return res.status(404).json({ erreur: 'Avis introuvable.' });
+  const message = texte(req.body?.message, { min: 5, max: 1000 });
+  const contact = req.body?.contact == null || req.body.contact === '' ? null
+    : typeof req.body.contact === 'string' && /^\+?[\d\s.-]{6,20}$/.test(req.body.contact.trim()) ? req.body.contact.trim() : undefined;
+  if (!message || contact === undefined) return res.status(400).json({ erreur: 'Message (5 caractères min.) ou téléphone invalide.' });
+  db.prepare('INSERT INTO temoignages (avis_id, message, contact) VALUES (?, ?, ?)').run(a.id, message, contact);
+  notifierFamille(a.id, { title: `💬 Nouveau témoignage — ${a.titre}`, body: message.slice(0, 140) });
+  res.status(201).json({ ok: true });
+});
+
+app.get('/api/avis/:id/temoignages', (req, res) => {
+  const id = Number(req.params.id) || 0;
+  if (!accesComplet(req, id)) return res.status(403).json({ erreur: 'Accès réservé à la famille et aux autorités.' });
+  res.json(db.prepare('SELECT id, message, contact, cree_le FROM temoignages WHERE avis_id = ? ORDER BY id DESC').all(id));
+});
+
+// La famille (code de gestion) reçoit les nouvelles de son avis par notification.
+app.post('/api/avis/:id/suivre', limiteur(20, 60 * 60 * 1000), (req, res) => {
+  const row = stmt.avisPrive.get(Number(req.params.id) || 0);
+  if (!tokenValide(row, req.get('X-Token'))) return res.status(403).json({ erreur: 'Code de gestion invalide.' });
+  const sub = req.body?.abonnement;
+  const cleOk = (k, max) => typeof k === 'string' && /^[A-Za-z0-9_-]+={0,2}$/.test(k) && k.length <= max;
+  if (!sub || !endpointValide(sub.endpoint) || !cleOk(sub.keys?.p256dh, 200) || !cleOk(sub.keys?.auth, 100)) {
+    return res.status(400).json({ erreur: 'Navigateur non compatible avec les notifications.' });
+  }
+  db.prepare('INSERT OR REPLACE INTO suivi_famille (avis_id, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)')
+    .run(row.id, sub.endpoint, sub.keys.p256dh, sub.keys.auth);
+  res.status(201).json({ ok: true });
+});
+
+// ---------- Recherche par photo ----------
+app.post('/api/recherche-photo', limiteur(30, 60 * 60 * 1000), async (req, res) => {
+  const img = decoderJpeg(req.body?.photo, MAX_PHOTO_BYTES);
+  if (!img) return res.status(400).json({ erreur: 'Photo invalide (JPEG, 3 Mo max).' });
+  let v;
+  try {
+    await vision.attente(); // les photos publiées juste avant sont analysées
+    v = await vision.empreinte(img);
+  } catch {
+    return res.status(400).json({ erreur: 'Photo illisible.' });
+  }
+  res.json(ressemblances(v, { type: req.body.type, statut: req.body.statut }).map((a) => ({ ...a, score: Math.round(a.score * 100) })));
 });
 
 app.post('/api/avis/:id/signaler', limiteur(20, 60 * 60 * 1000), (req, res) => {
@@ -484,9 +693,26 @@ admin.use(limiteur(60, 60 * 1000), (req, res, next) =>
   egalSecret(ADMIN_TOKEN, req.get('X-Admin')) ? next() : res.status(403).json({ erreur: 'Clé admin invalide.' }));
 
 admin.get('/signales', (req, res) => {
-  res.json(db.prepare(`SELECT ${PUBLIC_COLS}, signalements, protege, masque FROM avis
+  res.json(db.prepare(`SELECT ${ALL_COLS}, signalements, protege, masque FROM avis
     WHERE (signalements > 0 AND protege = 0) OR masque = 1
     ORDER BY masque DESC, signalements DESC, avis.cree_le DESC LIMIT 100`).all());
+});
+
+// Avis récents pas encore vérifiés (ni par l'admin, ni par une autorité).
+admin.get('/nouveaux', (req, res) => {
+  res.json(db.prepare(`SELECT ${ALL_COLS}, signalements, masque FROM avis
+    WHERE protege = 0 AND masque = 0 AND resolu = 0 ORDER BY avis.cree_le DESC LIMIT 50`).all());
+});
+
+admin.post('/avis/:id/cloturer', (req, res) => {
+  const { changes } = db.prepare('UPDATE avis SET resolu = 1 WHERE id = ?').run(Number(req.params.id) || 0);
+  changes ? res.json({ ok: true }) : res.status(404).json({ erreur: 'Avis introuvable.' });
+});
+
+admin.get('/rapprochements', (req, res) => res.json(aRapprocher(null)));
+admin.post('/rapprochements', (req, res) => {
+  const ok = confirmerRapprochement(Number(req.body?.perdu_id) || 0, Number(req.body?.trouve_id) || 0, null);
+  ok ? res.status(201).json({ ok: true }) : res.status(400).json({ erreur: 'Rapprochement impossible.' });
 });
 
 admin.post('/avis/:id/valider', (req, res) => {
@@ -607,8 +833,9 @@ function avisDeZone(org, { resolu, type }) {
   const params = [resolu === '1' ? 1 : 0];
   if (TYPES.includes(type)) { where.push('type = ?'); params.push(type); }
   if (org.rayon_km) { where.push('lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?'); params.push(...boite(org, org.rayon_km)); }
-  const rows = db.prepare(`SELECT ${PUBLIC_COLS}, signalements, masque,
-      (SELECT COUNT(*) FROM suivis s WHERE s.avis_id = avis.id) AS nb_suivis
+  const rows = db.prepare(`SELECT ${ALL_COLS}, signalements, masque,
+      (SELECT COUNT(*) FROM suivis s WHERE s.avis_id = avis.id) AS nb_suivis,
+      (SELECT COUNT(*) FROM temoignages t WHERE t.avis_id = avis.id) AS nb_temoignages
     FROM avis WHERE ${where.join(' AND ')}
     ORDER BY (type = 'personne' AND statut = 'perdu') DESC, avis.cree_le DESC LIMIT 500`).all(...params);
   return org.rayon_km ? rows.filter((a) => distanceKm(org, a) <= org.rayon_km) : rows;
@@ -617,7 +844,8 @@ function avisDeZone(org, { resolu, type }) {
 pro.get('/avis', (req, res) => res.json(avisDeZone(req.org, req.query)));
 
 pro.get('/avis.csv', (req, res) => {
-  const cols = ['id', 'cree_le', 'type', 'statut', 'titre', 'age', 'ville', 'lieu', 'date_evenement', 'contact_nom', 'contact_tel', 'description', 'suivi', 'lat', 'lng'];
+  const cols = ['id', 'cree_le', 'type', 'statut', 'titre', 'age', 'sexe', 'taille_cm', 'vetements', 'ville', 'lieu', 'date_evenement',
+    'contact_nom', 'contact_tel', 'description', 'suivi', 'nb_temoignages', 'lat', 'lng'];
   // Neutralise les formules (=, +, -, @) qu'un tableur exécuterait.
   const cell = (v) => {
     let t = v == null ? '' : String(v);
@@ -642,7 +870,15 @@ pro.post('/avis/:id/suivi', (req, res) => {
   else if (action === 'masque') db.prepare('UPDATE avis SET masque = 1 WHERE id = ?').run(a.id);
   // Un avis suivi par une autorité ne peut plus être masqué par de faux signalements.
   else db.prepare('UPDATE avis SET protege = 1 WHERE id = ?').run(a.id);
+  const libelles = { pris_en_charge: '🛡️ Pris en charge', verifie: '✅ Avis vérifié', info: 'ℹ️ Information', retrouve: '🎉 Retrouvé' };
+  if (libelles[action]) notifierFamille(a.id, { title: `${libelles[action]} — ${req.org.nom}`, body: message || 'Ouvrez votre avis pour les détails.' });
   res.status(201).json({ ok: true });
+});
+
+pro.get('/rapprochements', (req, res) => res.json(aRapprocher(req.org)));
+pro.post('/rapprochements', (req, res) => {
+  const ok = confirmerRapprochement(Number(req.body?.perdu_id) || 0, Number(req.body?.trouve_id) || 0, req.org);
+  ok ? res.status(201).json({ ok: true }) : res.status(400).json({ erreur: 'Rapprochement impossible.' });
 });
 
 app.use('/api/pro', pro);
@@ -683,7 +919,11 @@ app.use((err, req, res, _next) => {
   });
 });
 
-const server = app.listen(PORT, () => console.log(`Avis de recherche → http://localhost:${PORT}`));
+const server = app.listen(PORT, () => {
+  console.log(`Avis de recherche → http://localhost:${PORT}`);
+  // Charge le modèle de vision dès le démarrage : la première recherche par photo reste rapide.
+  vision.prechauffer().catch((err) => console.error('vision indisponible :', err.message));
+});
 
 // Arrêt propre : termine les requêtes en cours puis ferme la base.
 for (const sig of ['SIGTERM', 'SIGINT']) {

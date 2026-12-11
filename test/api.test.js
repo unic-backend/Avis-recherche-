@@ -33,6 +33,26 @@ function abonnement(nom) {
   };
 }
 const attendre = (ms) => new Promise((r) => setTimeout(r, ms));
+const jpeg = require('jpeg-js');
+
+// Images de synthèse : motif A (cercles), sa variante (plus claire, recadrée) et motif B (rayures).
+function image(motif, { clair = 0, decal = 0 } = {}) {
+  const W = 240, data = Buffer.alloc(W * W * 4);
+  for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+    const X = x + decal, i = (y * W + x) * 4;
+    const r = Math.hypot(X - 120, y - 120);
+    const [R, G, B] = motif === 'A'
+      ? (Math.floor(r / 18) % 2 ? [200, 40, 40] : [250, 220, 60])
+      : (Math.floor((X + y) / 14) % 2 ? [30, 90, 200] : [20, 20, 20]);
+    data[i] = Math.min(255, R + clair); data[i + 1] = Math.min(255, G + clair); data[i + 2] = Math.min(255, B + clair); data[i + 3] = 255;
+  }
+  return 'data:image/jpeg;base64,' + jpeg.encode({ data, width: W, height: W }, 90).data.toString('base64');
+}
+
+async function suivreAvis(id, token, nom) {
+  const r = await req('POST', `/api/avis/${id}/suivre`, { body: { abonnement: abonnement(nom) }, headers: { 'X-Token': token } });
+  assert.equal(r.status, 201);
+}
 
 // Plus petit JPEG valide (1×1 pixel).
 const JPEG = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
@@ -60,7 +80,7 @@ before(async () => {
   await new Promise((ok) => pushSrv.listen(0, '127.0.0.1', ok));
   srv = spawn(process.execPath, ['--no-warnings', path.join(__dirname, '..', 'server.js')], {
     env: {
-      ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 30,
+      ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 100,
       PUSH_HOSTS: '127.0.0.1', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: '', https_proxy: '',
     },
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -137,7 +157,10 @@ test('gestion : mauvais code refusé, bon code accepté', async () => {
   assert.equal((await req('POST', `/api/avis/${id}/resolu`, { body: {}, headers: { 'X-Token': 'faux' } })).status, 403);
   assert.equal((await req('POST', `/api/avis/${id}/resolu`, { body: {}, headers: { 'X-Token': token } })).status, 200);
   const resolus = await req('GET', '/api/avis?resolu=1');
-  assert.ok(resolus.data.avis.some((a) => a.id === id));
+  // Protection : une personne retrouvée disparaît du public, mais la famille garde l'accès.
+  assert.ok(!resolus.data.avis.some((a) => a.id === id));
+  assert.equal((await req('GET', `/api/avis/${id}`)).status, 404);
+  assert.equal((await req('GET', `/api/avis/${id}`, { headers: { 'X-Token': token } })).data.resolu, 1);
   assert.equal((await req('DELETE', `/api/avis/${id}`, { body: {}, headers: { 'X-Token': token } })).status, 200);
   assert.equal((await req('GET', `/api/avis/${id}`)).status, 404);
 });
@@ -297,7 +320,8 @@ test('autorités : suivi officiel public, masquage et retrouvé', async () => {
   assert.equal((await req('GET', `/api/avis/${faux.id}`)).status, 200, 'admin peut rétablir');
 
   await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'retrouve', message: 'Remis à sa mère.' }, headers: C });
-  assert.equal((await req('GET', `/api/avis/${id}`)).data.resolu, 1);
+  assert.equal((await req('GET', `/api/avis/${id}`)).status, 404, 'personne retrouvée : plus publique');
+  assert.equal((await req('GET', `/api/avis/${id}`, { headers: C })).data.resolu, 1);
 });
 
 test('autorités : export CSV protégé contre les formules', async () => {
@@ -324,8 +348,96 @@ test('autorités : publication officielle, annuaire, désactivation', async () =
   assert.equal((await req('GET', '/api/partenaires')).data.length, 0);
 });
 
+test('module 1 : fiche détaillée et contact protégé', async () => {
+  const bad = await req('POST', '/api/avis', { body: avisValide({ sexe: 'X', taille_cm: 900 }) });
+  assert.deepEqual(bad.data.champs.sort(), ['sexe', 'taille_cm']);
+  const { id, token } = await creer({ sexe: 'F', taille_cm: 120, vetements: 'Robe jaune, sandales', contact_public: false });
+  const pub = (await req('GET', `/api/avis/${id}`)).data;
+  assert.deepEqual([pub.sexe, pub.taille_cm, pub.vetements], ['F', 120, 'Robe jaune, sandales']);
+  assert.equal(pub.contact_tel, null, 'numéro caché au public');
+  assert.equal((await req('GET', `/api/avis/${id}`, { headers: { 'X-Token': token } })).data.contact_tel, '+221 77 123 45 67');
+});
+
+test('contact sécurisé : témoignage transmis à la famille et aux autorités', async () => {
+  const { id, token } = await creer({ titre: 'Ibrahima, 10 ans', contact_public: false });
+  await suivreAvis(id, token, 'famille-ibrahima');
+  recus.length = 0;
+  assert.equal((await req('POST', `/api/avis/${id}/temoignages`, { body: { message: 'x' } })).status, 400);
+  const t = await req('POST', `/api/avis/${id}/temoignages`, { body: { message: 'Vu au marché Sandaga vers 15 h.', contact: '77 000 11 22' } });
+  assert.equal(t.status, 201);
+  await attendre(400);
+  assert.deepEqual(recus.map((r) => r.chemin), ['/push/famille-ibrahima']);
+  assert.equal((await req('GET', `/api/avis/${id}/temoignages`)).status, 403, 'jamais public');
+  const fam = await req('GET', `/api/avis/${id}/temoignages`, { headers: { 'X-Token': token } });
+  assert.equal(fam.data[0].message, 'Vu au marché Sandaga vers 15 h.');
+  const adm = await req('GET', `/api/avis/${id}/temoignages`, { headers: { 'X-Admin': ADMIN } });
+  assert.equal(adm.data[0].contact, '77 000 11 22');
+});
+
+test('module 2 : personne trouvée confidentielle et rapprochement', async () => {
+  const A = { 'X-Admin': ADMIN };
+  // Disparitions : la bonne (fille ~7 ans à Pikine) et deux leurres.
+  const bonne = await creer({ titre: 'Mariama, 7 ans', sexe: 'F', age: '7', taille_cm: 115, lat: 14.755, lng: -17.39, date_evenement: '2026-12-01' });
+  const garcon = await creer({ titre: 'Modou, 7 ans', sexe: 'M', age: '7', lat: 14.755, lng: -17.39 });
+  const loin = await creer({ titre: 'Khady, 30 ans', sexe: 'F', age: '30', lat: 12.58, lng: -16.27 });
+  await suivreAvis(bonne.id, bonne.token, 'famille-mariama');
+
+  const t = await req('POST', '/api/avis', { body: avisValide({
+    statut: 'trouve', titre: 'Fillette trouvée seule', sexe: 'F', age: '7', taille_cm: 115, lat: 14.76, lng: -17.385,
+  }) });
+  assert.equal(t.status, 201);
+  assert.equal(t.data.prive, true);
+  assert.equal(t.data.alertes, 0, 'aucune alerte publique');
+  assert.equal((await req('GET', `/api/avis/${t.data.id}`)).status, 404, 'jamais public');
+  assert.ok(!(await req('GET', '/api/avis?type=personne&statut=trouve')).data.avis.length);
+
+  const liste = await req('GET', '/api/admin/rapprochements', { headers: A });
+  const dossier = liste.data.find((x) => x.id === t.data.id);
+  assert.equal(dossier.candidats[0].id, bonne.id, 'meilleur candidat en premier');
+  assert.ok(!dossier.candidats.some((c) => c.id === garcon.id), 'sexe différent exclu');
+  assert.ok(!dossier.candidats.some((c) => c.id === loin.id), 'âge et distance incompatibles exclus');
+
+  recus.length = 0;
+  const ok = await req('POST', '/api/admin/rapprochements', { body: { perdu_id: bonne.id, trouve_id: t.data.id }, headers: A });
+  assert.equal(ok.status, 201);
+  await attendre(400);
+  assert.deepEqual(recus.map((r) => r.chemin), ['/push/famille-mariama']);
+  assert.equal((await req('GET', `/api/avis/${bonne.id}`, { headers: { 'X-Token': bonne.token } })).data.resolu, 1);
+  assert.equal((await req('POST', '/api/admin/rapprochements', { body: { perdu_id: garcon.id, trouve_id: garcon.id }, headers: A })).status, 400);
+});
+
+test('module 3 : recherche par photo et alerte de ressemblance', async () => {
+  const objet = { type: 'objet', age: '', lat: 14.69, lng: -17.44 };
+  const perdu = await creer({ ...objet, titre: 'Sac à motifs ronds', photo: image('A') });
+  await creer({ ...objet, statut: 'trouve', titre: 'Sac rayé bleu', photo: image('B') });
+  await suivreAvis(perdu.id, perdu.token, 'famille-sac');
+  recus.length = 0;
+  const trouve = await creer({ ...objet, statut: 'trouve', titre: 'Sac trouvé à Colobane', photo: image('A', { clair: 25, decal: 12 }) });
+  await req('POST', '/api/recherche-photo', { body: { photo: image('B') } }); // attend la fin des analyses
+  await attendre(300);
+  assert.deepEqual(recus.map((r) => r.chemin), ['/push/famille-sac'], 'propriétaire prévenu');
+
+  const r = await req('POST', '/api/recherche-photo', { body: { photo: image('A', { clair: 10, decal: 5 }), statut: 'trouve' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.data[0].id, trouve.id, 'la photo la plus proche en premier');
+  assert.ok(r.data[0].score >= 75, `score ${r.data[0].score}`);
+  const autre = r.data.find((a) => a.titre === 'Sac rayé bleu');
+  assert.ok(!autre || autre.score < r.data[0].score - 15, 'objet différent nettement moins bien classé');
+  assert.equal((await req('POST', '/api/recherche-photo', { body: { photo: 'data:image/jpeg;base64,AAAA' } })).status, 400);
+});
+
+test('module 5 : vérification et clôture par l\'admin', async () => {
+  const A = { 'X-Admin': ADMIN };
+  const { id } = await creer({ type: 'animal', titre: 'Chien à vérifier', age: '' });
+  assert.ok((await req('GET', '/api/admin/nouveaux', { headers: A })).data.some((a) => a.id === id));
+  await req('POST', `/api/admin/avis/${id}/valider`, { body: {}, headers: A });
+  assert.ok(!(await req('GET', '/api/admin/nouveaux', { headers: A })).data.some((a) => a.id === id), 'vérifié : sort de la file');
+  await req('POST', `/api/admin/avis/${id}/cloturer`, { body: {}, headers: A });
+  assert.equal((await req('GET', `/api/avis/${id}`)).data.resolu, 1, 'animal clos reste visible');
+});
+
 test('limite anti-spam des publications', async () => {
   let r;
-  for (let i = 0; i < 32; i++) r = await req('POST', '/api/avis', { body: avisValide() });
+  for (let i = 0; i < 102; i++) r = await req('POST', '/api/avis', { body: avisValide() });
   assert.equal(r.status, 429);
 });

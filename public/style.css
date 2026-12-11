@@ -402,6 +402,54 @@ select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px
 @media (max-width: 360px) { .grid { grid-template-columns: 1fr; } }
 
 /* ---------- Affiche imprimable ---------- */
+/* ---------- Modules : contact sécurisé, confidentialité, photo, rapprochements ---------- */
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.hero-link { display: inline-block; margin-top: .9rem; color: var(--accent); font-weight: 650; text-decoration: none; }
+.hero-link:hover { text-decoration: underline; }
+.notice.prive { background: var(--surface-2); border: 1px solid var(--border); }
+.official.prive { background: var(--surface-2); color: var(--text); }
+.bloc-personne { display: grid; gap: 1rem; }
+.bloc-personne[hidden] { display: none; }
+.temoignage { display: grid; gap: .75rem; margin-top: 1.25rem; padding-top: 1.25rem; border-top: 1px solid var(--border); }
+.temoignage h3 { margin: 0; font-size: 1rem; }
+.temoignage .btn { justify-self: start; }
+.temoins { margin-top: 1.5rem; padding: 1.25rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.temoins h2 { margin-top: 0; font-size: 1.1rem; }
+.temoins-liste { display: grid; gap: .6rem; margin: .5rem 0 0; padding: 0; list-style: none; }
+.temoins-liste > li, .temoins-liste > p { margin: 0; padding: .7rem .85rem; border-radius: var(--radius-sm); background: var(--surface-2); overflow-wrap: anywhere; }
+.temoins-liste li p { margin: 0; }
+.temoins-liste li .meta { margin-top: .3rem; }
+.suivre { margin: 1.5rem 0 0; padding: 1rem; border-radius: var(--radius); background: var(--surface-2); }
+.suivre p { margin: 0 0 .75rem; }
+.similaires { text-align: left; margin-top: 2rem; }
+.similaires .grid { margin-top: .75rem; }
+.score {
+  position: absolute; right: .75rem; bottom: .75rem; padding: .2rem .6rem; border-radius: 999px;
+  background: rgb(0 0 0 / .72); color: #fff; font-size: .8rem; font-weight: 700;
+}
+.photo-search { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; margin: 1rem 0 .5rem; }
+.photo-pick { cursor: pointer; }
+.photo-pick:focus-within { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 2px; }
+.photo-search .photo-preview img { width: 112px; }
+.rapprochements { display: grid; gap: .9rem; margin-bottom: 1.5rem; }
+.rappro { padding: 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+.rappro-trouve { display: grid; grid-template-columns: 96px 1fr; gap: 1rem; align-items: start; }
+.rappro-trouve .meta { white-space: normal; }
+.candidats { display: grid; gap: .5rem; margin: 1rem 0 0; padding: 0; list-style: none; }
+.candidats li {
+  display: grid; grid-template-columns: 48px 1fr auto auto; gap: .75rem; align-items: center;
+  padding: .55rem .7rem; border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.candidats .meta { white-space: normal; margin: .15rem 0 0; }
+.cand-img { width: 48px; height: 48px; object-fit: cover; border-radius: 8px; font-size: 1.3rem; }
+.score-pill { padding: .15rem .55rem; border-radius: 999px; background: var(--ok-soft); color: var(--ok); font-weight: 700; font-size: .82rem; }
+@media (max-width: 600px) {
+  .rappro-trouve { grid-template-columns: 64px 1fr; }
+  .rappro-trouve .pro-img { width: 64px; height: 64px; }
+  .candidats li { grid-template-columns: 48px 1fr; }
+  .candidats li .score-pill, .candidats li .btn { grid-column: span 1; justify-self: start; }
+}
+
 @media print {
   @page { size: A4; margin: 12mm; }
   :root { --text: #000; --muted: #333; --surface: #fff; --border: #999; }

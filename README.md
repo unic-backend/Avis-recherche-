@@ -16,6 +16,17 @@ personnes disparues, animaux et objets perdus ou trouvés.
   comptes créés uniquement par l'admin après vérification, tableau de bord de leur zone (disparitions en premier),
   suivi officiel public (pris en charge, vérifié, information, retrouvé), masquage des faux avis avec motif,
   publication d'avis officiels (badge ✓), export tableur, alertes de zone.
+- **Personnes disparues** : sexe, âge, taille approximative, vêtements portés, dernier lieu, date.
+  **Contact sécurisé** : la famille peut masquer son téléphone ; les témoins écrivent via la plateforme
+  (message lu par la famille et les autorités), notification push à la famille (`🔔 Recevoir les nouvelles`).
+- **Personnes retrouvées** : signalement **confidentiel**, jamais publié (ni fiche, ni photo, ni téléphone).
+  Les autorités et l'admin voient les disparitions compatibles (score sur 100 : sexe, âge, taille, distance, dates)
+  et confirment le rapprochement : les deux avis sont clôturés, la famille est prévenue.
+  Un cas de personne résolu disparaît aussi du public.
+- **Recherche par photo** (`/#/photo`) pour objets et animaux : empreinte visuelle MobileNet calculée sur le serveur,
+  annonces classées par ressemblance. Un objet trouvé très ressemblant (≥ 75 %) prévient le propriétaire qui suit son avis.
+- **Administration** : nouveaux avis à vérifier (alerte mineurs), avis signalés, clôture, suppression des fausses annonces,
+  rapprochements.
 - Page publique « Urgences et partenaires » : 17, 18, 1515, 116 et annuaire des organisations.
 - Filtre « Près de moi » et lien « Voir sur la carte ».
 - Lien partagé `/avis/123` : aperçu avec titre et photo dans WhatsApp, Facebook…
@@ -56,3 +67,11 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 - iPhone : alertes disponibles seulement si l'appli est ajoutée à l'écran d'accueil (iOS 16.4+).
 - Coordonnées de `public/localites.json` : approximatives, à affiner avec des données officielles.
 - Incrémenter `VERSION` dans `public/sw.js` à chaque déploiement.
+
+## Reconnaissance visuelle
+
+Modèle MobileNet v1 0.50 (224 px) de TensorFlow.js, inclus dans `models/` (5 Mo, licence Apache 2.0),
+exécuté en WebAssembly (`@tensorflow/tfjs-backend-wasm`) : aucun service externe, aucune clé.
+Environ 0,1 à 0,3 s par photo. Seuils dans `server.js` : `SEUIL_RESSEMBLANCE` (affichage), `SEUIL_ALERTE_OBJET` (notification).
+Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies photos.
+

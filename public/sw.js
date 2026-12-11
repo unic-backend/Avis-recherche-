@@ -1,6 +1,6 @@
 'use strict';
 // Incrémenter VERSION à chaque déploiement pour renouveler le cache.
-const VERSION = 'v4';
+const VERSION = 'v5';
 const SHELL = `shell-${VERSION}`;
 const RUNTIME = `runtime-${VERSION}`;
 const MAX_RUNTIME = 120; // entrées max (avis + photos) pour ne pas saturer le téléphone
