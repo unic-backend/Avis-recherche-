@@ -281,7 +281,7 @@ if (ALL_COLS.includes('CASE WHEN')) throw new Error('ALL_COLS : colonne masquée
 const stmt = {
   avisVisible: db.prepare(`SELECT ${PUBLIC_COLS} FROM avis WHERE id = ? AND ${VISIBLE}`),
   avisComplet: db.prepare(`SELECT ${ALL_COLS}, masque, signalements FROM avis WHERE id = ?`),
-  avisPrive: db.prepare(`SELECT id, type, statut, titre, ville, photo, token_hash, user_id, org_id, verifie, resolu,
+  avisPrive: db.prepare(`SELECT id, type, statut, titre, ville, photo, token_hash, user_id, org_id, verifie, resolu, a_confirmer,
     (${PRIVE}) AS prive FROM avis WHERE id = ?`),
   supprimer: db.prepare('DELETE FROM avis WHERE id = ?'),
 };
@@ -961,7 +961,9 @@ app.post('/api/avis/:id/resolu', limiteur(30, 60 * 1000), (req, res) => {
 app.post('/api/avis/:id/confirmation', limiteur(30, 60 * 1000), (req, res) => {
   const row = stmt.avisPrive.get(Number(req.params.id) || 0);
   if (!estProprietaire(req, row)) return res.status(403).json({ erreur: 'Seul l\'auteur de l\'avis peut confirmer.' });
-  if (req.body?.retrouve === true) {
+  if (typeof req.body?.retrouve !== 'boolean') return res.status(400).json({ erreur: 'Requête invalide.' });
+  if (!row.a_confirmer) return res.status(409).json({ erreur: 'Aucune confirmation en attente pour cet avis.' });
+  if (req.body.retrouve) {
     db.prepare('UPDATE avis SET resolu = 1, a_confirmer = 0 WHERE id = ?').run(row.id);
     effacerVisage(row.id);
   } else {
@@ -971,6 +973,9 @@ app.post('/api/avis/:id/confirmation', limiteur(30, 60 * 1000), (req, res) => {
     if (r) {
       db.prepare('UPDATE avis SET resolu = 0 WHERE id = ?').run(r.trouve_id);
       db.prepare('DELETE FROM rapprochements WHERE id = ?').run(r.id);
+      // Son empreinte de visage avait été effacée : on la recalcule pour les prochains rapprochements.
+      const t = stmt.avisComplet.get(r.trouve_id);
+      if (t?.photo) indexerVisage(t).catch((e) => console.error('visage', e.message));
     }
     alerterAutorites({ id: row.id, ...stmt.avisComplet.get(row.id) },
       { title: '↩️ Rapprochement refusé par la famille', body: 'La recherche continue. Ouvrez votre tableau de bord.' }, 'normal', ORG_SENSIBLES);
