@@ -34,6 +34,7 @@ function abonnement(nom) {
 }
 const attendre = (ms) => new Promise((r) => setTimeout(r, ms));
 const jpeg = require('jpeg-js');
+const visages = require('./visages');
 
 // Images de synthèse : motif A (cercles), sa variante (plus claire, recadrée) et motif B (rayures).
 function image(motif, { clair = 0, decal = 0 } = {}) {
@@ -61,34 +62,76 @@ const avisValide = (extra = {}) => ({
   type: 'personne', statut: 'perdu', titre: 'Awa Diop, 8 ans',
   description: 'Robe jaune, tresses, vue près du marché.', ville: 'Dakar', lieu: 'Médina',
   date_evenement: new Date().toISOString().slice(0, 10), contact_nom: 'Moussa',
-  contact_tel: '+221 77 123 45 67', age: '8', lat: 14.6868, lng: -17.4562, ...extra, // Gueule Tapée
+  contact_tel: '+221 77 123 45 67', age: '8', lat: 14.6868, lng: -17.4562, lien: 'parent', ...extra, // Gueule Tapée
 });
 
-async function req(method, url, { body, headers = {}, raw } = {}) {
+// Publication : compte citoyen par défaut (cookie de session), sauf cookie fourni ou anonyme.
+// Les autres requêtes sont anonymes (vue du public) sauf en-têtes explicites.
+let COMPTE = null;
+async function req(method, url, { body, headers = {}, raw, anonyme = false } = {}) {
+  const publier = method === 'POST' && url === '/api/avis';
+  const cookie = publier && !anonyme && COMPTE && !headers.Cookie ? { Cookie: COMPTE } : {};
   const res = await fetch(BASE + url, {
     method,
-    headers: { ...(body !== undefined && { 'Content-Type': 'application/json' }), ...headers },
+    headers: { ...(body !== undefined && { 'Content-Type': 'application/json' }), ...cookie, ...headers },
     body: raw ?? (body !== undefined ? JSON.stringify(body) : undefined),
   });
   const type = res.headers.get('content-type') || '';
   return { status: res.status, headers: res.headers, data: type.includes('json') ? await res.json() : await res.text() };
 }
 
-const creer = async (extra) => (await req('POST', '/api/avis', { body: avisValide(extra) })).data;
+const A = { 'X-Admin': ADMIN };
+// Publie un avis ; une disparition (en attente de vérification) est aussitôt vérifiée par l'admin.
+async function creer(extra, opts = {}) {
+  const r = await req('POST', '/api/avis', { body: avisValide(extra), ...opts });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  if (r.data.en_attente) {
+    const v = await req('POST', `/api/admin/avis/${r.data.id}/valider`, { body: {}, headers: A });
+    r.data.alertes = v.data.alertes;
+  }
+  return r.data;
+}
+
+// Codes SMS : en test, le fournisseur « console » les écrit dans la sortie du serveur.
+const smsRecus = [];
+async function code(tel) {
+  for (let i = 0; i < 50; i++) {
+    const m = smsRecus.findLast((l) => l.includes(tel));
+    if (m) return /code est (\d{6})/.exec(m)[1];
+    await attendre(20);
+  }
+  throw new Error('SMS non reçu');
+}
+async function connecter(tel, nom = 'Awa Ndiaye') {
+  smsRecus.length = 0;
+  const r1 = await req('POST', '/api/compte/code', { body: { telephone: tel }, anonyme: true });
+  assert.equal(r1.status, 200, JSON.stringify(r1.data));
+  const r2 = await req('POST', '/api/compte/connexion', { body: { telephone: tel, code: await code(r1.data.telephone), nom }, anonyme: true });
+  assert.equal(r2.status, 200, JSON.stringify(r2.data));
+  return r2.headers.get('set-cookie').split(';')[0];
+}
+async function orgConnectee(org) {
+  const cree = await req('POST', '/api/admin/organisations', { body: org, headers: A });
+  assert.equal(cree.status, 201);
+  const r = await req('POST', '/api/pro/connexion', { body: { identifiant: org.identifiant, motdepasse: cree.data.motdepasse } });
+  return { Cookie: r.headers.get('set-cookie').split(';')[0] };
+}
 
 before(async () => {
   await new Promise((ok) => pushSrv.listen(0, '127.0.0.1', ok));
   srv = spawn(process.execPath, ['--no-warnings', path.join(__dirname, '..', 'server.js')], {
     env: {
-      ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 100,
+      ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 100, PUBLICATIONS_PAR_JOUR: 1000, SMS_PROVIDER: 'console',
       PUSH_HOSTS: '127.0.0.1', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: '', https_proxy: '',
     },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
+  srv.stdout.on('data', (d) => smsRecus.push(...d.toString().split('\n').filter((l) => l.startsWith('[SMS '))));
   await new Promise((ok, ko) => {
     srv.stdout.on('data', (d) => d.toString().includes('http://') && ok());
     srv.on('exit', (c) => ko(new Error(`serveur arrêté (${c})`)));
   });
+  COMPTE = await connecter('77 555 00 01');
 });
 
 after(() => {
@@ -166,7 +209,7 @@ test('gestion : mauvais code refusé, bon code accepté', async () => {
 });
 
 test('signalements : masquage, puis validation admin protège', async () => {
-  const { id } = await creer();
+  const { id } = await creer({ type: 'animal', titre: 'Chèvre', age: '' });
   // Une seule IP en test : un signalement compte une fois par IP.
   await req('POST', `/api/avis/${id}/signaler`, { body: {} });
   await req('POST', `/api/avis/${id}/signaler`, { body: {} });
@@ -255,15 +298,16 @@ test('alertes de zone : bons destinataires, catégories, nettoyage', async () =>
 });
 
 test('anti-abus : 3 alertes de zone par jour et par IP', async () => {
-  // 2 diffusions déjà faites au test précédent.
-  assert.equal((await creer()).alertes, 1);
-  const bloquee = await creer();
+  // 1 diffusion d'un particulier déjà faite (les disparitions vérifiées par une autorité ne comptent pas).
+  const animal = { type: 'animal', titre: 'Mouton perdu', age: '' };
+  assert.equal((await creer(animal)).alertes, 1);
+  assert.equal((await creer(animal)).alertes, 1);
+  const bloquee = await creer(animal);
   assert.equal(bloquee.alertes, 0);
   assert.ok(bloquee.id > 0, "l'avis est publié même sans alerte");
 });
 
 test('autorités : création par l\'admin, connexion, session', async () => {
-  const A = { 'X-Admin': ADMIN };
   const org = { nom: 'Commissariat de Médina', type: 'police', telephone: '33 800 00 00', identifiant: 'police.medina',
     zone: 'Médina, Dakar', lat: 14.6805, lng: -17.45, rayon: 5 };
   assert.equal((await req('POST', '/api/admin/organisations', { body: org })).status, 403, 'admin requis');
@@ -296,12 +340,12 @@ test('autorités : tableau de bord limité à la zone, disparitions en premier',
   assert.ok(ids.includes(objet.id) && ids.includes(enfant.id));
   assert.ok(!data.some((a) => a.titre === 'Vélo à Ziguinchor'), 'hors zone exclu');
   assert.ok(ids.indexOf(enfant.id) < ids.indexOf(objet.id), 'personnes disparues en premier');
-  globalThis.enfantId = enfant.id;
+  globalThis.enfant = enfant;
 });
 
 test('autorités : suivi officiel public, masquage et retrouvé', async () => {
   const C = { Cookie: policeCookie };
-  const id = enfantId;
+  const { id, token } = enfant;
   assert.equal((await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'pris_en_charge' } })).status, 401);
   assert.equal((await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'pirater' }, headers: C })).status, 400);
   assert.equal((await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'pris_en_charge', message: 'Équipe sur place.' }, headers: C })).status, 201);
@@ -319,7 +363,12 @@ test('autorités : suivi officiel public, masquage et retrouvé', async () => {
   await req('POST', `/api/admin/avis/${faux.id}/valider`, { body: {}, headers: { 'X-Admin': ADMIN } });
   assert.equal((await req('GET', `/api/avis/${faux.id}`)).status, 200, 'admin peut rétablir');
 
+  // « Retrouvé » par une autorité : la recherche continue jusqu'à la confirmation de la famille.
   await req('POST', `/api/pro/avis/${id}/suivi`, { body: { action: 'retrouve', message: 'Remis à sa mère.' }, headers: C });
+  assert.equal((await req('GET', `/api/avis/${id}`)).status, 200, 'toujours recherché');
+  assert.equal((await req('GET', `/api/avis/${id}`, { headers: C })).data.a_confirmer, 1);
+  assert.equal((await req('POST', `/api/avis/${id}/confirmation`, { body: { retrouve: true }, anonyme: true })).status, 403);
+  assert.equal((await req('POST', `/api/avis/${id}/confirmation`, { body: { retrouve: true }, headers: { 'X-Token': token } })).status, 200);
   assert.equal((await req('GET', `/api/avis/${id}`)).status, 404, 'personne retrouvée : plus publique');
   assert.equal((await req('GET', `/api/avis/${id}`, { headers: C })).data.resolu, 1);
 });
@@ -375,7 +424,6 @@ test('contact sécurisé : témoignage transmis à la famille et aux autorités'
 });
 
 test('module 2 : personne trouvée confidentielle et rapprochement', async () => {
-  const A = { 'X-Admin': ADMIN };
   // Disparitions : la bonne (fille ~7 ans à Pikine) et deux leurres.
   const bonne = await creer({ titre: 'Mariama, 7 ans', sexe: 'F', age: '7', taille_cm: 115, lat: 14.755, lng: -17.39, date_evenement: '2026-12-01' });
   const garcon = await creer({ titre: 'Modou, 7 ans', sexe: 'M', age: '7', lat: 14.755, lng: -17.39 });
@@ -402,7 +450,18 @@ test('module 2 : personne trouvée confidentielle et rapprochement', async () =>
   assert.equal(ok.status, 201);
   await attendre(400);
   assert.deepEqual(recus.map((r) => r.chemin), ['/push/famille-mariama']);
-  assert.equal((await req('GET', `/api/avis/${bonne.id}`, { headers: { 'X-Token': bonne.token } })).data.resolu, 1);
+  const F = { 'X-Token': bonne.token };
+  let fam = (await req('GET', `/api/avis/${bonne.id}`, { headers: F })).data;
+  assert.deepEqual([fam.resolu, fam.a_confirmer], [0, 1], 'la famille doit confirmer');
+  // La famille répond « ce n'est pas mon enfant » : la recherche continue, le signalement est rouvert.
+  await req('POST', `/api/avis/${bonne.id}/confirmation`, { body: { retrouve: false }, headers: F });
+  fam = (await req('GET', `/api/avis/${bonne.id}`, { headers: F })).data;
+  assert.deepEqual([fam.resolu, fam.a_confirmer], [0, 0]);
+  assert.equal((await req('GET', `/api/avis/${bonne.id}`)).status, 200, 'toujours publique');
+  assert.ok((await req('GET', '/api/admin/rapprochements', { headers: A })).data.some((x) => x.id === t.data.id), 'signalement rouvert');
+  await req('POST', '/api/admin/rapprochements', { body: { perdu_id: bonne.id, trouve_id: t.data.id }, headers: A });
+  await req('POST', `/api/avis/${bonne.id}/confirmation`, { body: { retrouve: true }, headers: F });
+  assert.equal((await req('GET', `/api/avis/${bonne.id}`, { headers: F })).data.resolu, 1);
   assert.equal((await req('POST', '/api/admin/rapprochements', { body: { perdu_id: garcon.id, trouve_id: garcon.id }, headers: A })).status, 400);
 });
 
@@ -427,13 +486,204 @@ test('module 3 : recherche par photo et alerte de ressemblance', async () => {
 });
 
 test('module 5 : vérification et clôture par l\'admin', async () => {
-  const A = { 'X-Admin': ADMIN };
   const { id } = await creer({ type: 'animal', titre: 'Chien à vérifier', age: '' });
   assert.ok((await req('GET', '/api/admin/nouveaux', { headers: A })).data.some((a) => a.id === id));
   await req('POST', `/api/admin/avis/${id}/valider`, { body: {}, headers: A });
   assert.ok(!(await req('GET', '/api/admin/nouveaux', { headers: A })).data.some((a) => a.id === id), 'vérifié : sort de la file');
   await req('POST', `/api/admin/avis/${id}/cloturer`, { body: {}, headers: A });
   assert.equal((await req('GET', `/api/avis/${id}`)).data.resolu, 1, 'animal clos reste visible');
+});
+
+test('comptes : identité vérifiée par SMS, sessions, blocage', async () => {
+  // Sans compte : publication refusée.
+  const anonyme = await req('POST', '/api/avis', { body: avisValide(), anonyme: true });
+  assert.equal(anonyme.status, 401);
+  assert.equal(anonyme.data.connexion, true);
+  assert.equal((await req('POST', '/api/compte/code', { body: { telephone: '12' } })).status, 400);
+  assert.equal((await req('POST', '/api/compte/code', { body: { telephone: '+33 6 12 34 56 78' } })).status, 400, 'numéros étrangers refusés (fraude SMS)');
+
+  // Mauvais codes : 5 essais au maximum, puis le code est détruit.
+  smsRecus.length = 0;
+  const tel = '+221 78 000 00 09';
+  const d = await req('POST', '/api/compte/code', { body: { telephone: tel } });
+  assert.equal(d.data.telephone, '+221780000009', 'numéro normalisé');
+  const bon = await code('+221780000009');
+  for (let i = 0; i < 5; i++) {
+    const faux = String((Number(bon) + 1 + i) % 1e6).padStart(6, '0');
+    assert.equal((await req('POST', '/api/compte/connexion', { body: { telephone: tel, code: faux, nom: 'Test Test' } })).status, 400);
+  }
+  assert.equal((await req('POST', '/api/compte/connexion', { body: { telephone: tel, code: bon, nom: 'Test Test' } })).status, 400, 'code détruit après 5 échecs');
+
+  // Nouveau compte : prénom + nom exigés, puis session HttpOnly / SameSite=Strict.
+  smsRecus.length = 0;
+  await req('POST', '/api/compte/code', { body: { telephone: tel } });
+  const c = await code('+221780000009');
+  const sansNom = await req('POST', '/api/compte/connexion', { body: { telephone: tel, code: c } });
+  assert.equal(sansNom.data.nom_requis, true);
+  const ok = await req('POST', '/api/compte/connexion', { body: { telephone: tel, code: c, nom: 'Fatou Diop' } });
+  assert.equal(ok.status, 200);
+  assert.match(ok.headers.get('set-cookie'), /HttpOnly/i);
+  assert.match(ok.headers.get('set-cookie'), /SameSite=Strict/i);
+  const C = { Cookie: ok.headers.get('set-cookie').split(';')[0] };
+  assert.equal((await req('GET', '/api/compte/moi', { headers: C })).data.nom, 'Fatou Diop');
+  assert.equal((await req('POST', '/api/compte/connexion', { body: { telephone: tel, code: c } })).status, 400, 'code à usage unique');
+
+  // L'auteur gère son avis avec son compte ; les autres non.
+  const a = await creer({ type: 'objet', titre: 'Clés de voiture', age: '' }, { headers: C });
+  assert.ok((await req('GET', '/api/compte/avis', { headers: C })).data.some((x) => x.id === a.id));
+  assert.equal((await req('POST', `/api/avis/${a.id}/resolu`, { body: {}, headers: { Cookie: COMPTE } })).status, 403);
+  assert.equal((await req('POST', `/api/avis/${a.id}/resolu`, { body: {}, headers: C })).status, 200);
+
+  // Compte bloqué (fausse annonce) : session coupée, plus de code SMS.
+  const moi = (await req('GET', '/api/compte/moi', { headers: C })).data;
+  await req('POST', `/api/admin/utilisateurs/${moi.id}`, { body: { bloque: true }, headers: A });
+  assert.equal((await req('GET', '/api/compte/moi', { headers: C })).data, null);
+  assert.equal((await req('POST', '/api/avis', { body: avisValide(), headers: C })).status, 401);
+  assert.equal((await req('POST', '/api/compte/code', { body: { telephone: tel } })).status, 403);
+  assert.ok((await req('GET', '/api/admin/journal', { headers: A })).data.some((j) => j.action === 'blocage_compte'));
+});
+
+test('disparition : vérification par une autorité avant publication', async () => {
+  const police = await orgConnectee({ nom: 'Brigade de Fass', type: 'gendarmerie', telephone: '33 800 11 11',
+    identifiant: 'gendarmerie.fass', zone: 'Fass, Dakar', lat: 14.687, lng: -17.455, rayon: 10 });
+  const asso = await orgConnectee({ nom: 'Association Entraide', type: 'association', telephone: '33 800 22 22',
+    identifiant: 'asso.entraide', rayon: '' });
+  await req('POST', '/api/pro/notifications', { body: { abonnement: abonnement('gendarmes') }, headers: police });
+  const sub = abonnement('voisin-fass');
+  await req('POST', '/api/alertes', { body: { abonnement: sub, lat: 14.687, lng: -17.456, rayon: 3, types: ['personne'], zone: 'Fass' } });
+
+  assert.equal((await req('POST', '/api/avis', { body: avisValide({ lien: 'inconnu' }) })).data.champs[0], 'lien', 'lien de parenté obligatoire');
+  recus.length = 0;
+  const r = await req('POST', '/api/avis', { body: avisValide({ titre: 'Aminata, 6 ans', reference_plainte: 'PV 123/2026' }) });
+  assert.equal(r.status, 201);
+  assert.deepEqual([r.data.en_attente, r.data.alertes], [true, 0], 'pas d\'alerte avant vérification');
+  await attendre(400);
+  assert.deepEqual(recus.map((x) => x.chemin), ['/push/gendarmes'], 'autorités prévenues, pas le public');
+  assert.equal((await req('GET', `/api/avis/${r.data.id}`)).status, 404, 'invisible avant vérification');
+  assert.ok(!(await req('GET', '/api/avis?q=Aminata')).data.avis.length);
+  const famille = (await req('GET', `/api/avis/${r.data.id}`, { headers: { 'X-Token': r.data.token } })).data;
+  assert.deepEqual([famille.verifie, famille.reference_plainte, famille.lien], [0, 'PV 123/2026', 'parent']);
+
+  // Une association ne voit ni ne vérifie un avis en attente ; la gendarmerie oui (publication + alertes).
+  const refus = await req('POST', `/api/pro/avis/${r.data.id}/suivi`, { body: { action: 'verifie' }, headers: asso });
+  assert.equal(refus.status, 403);
+  assert.equal((await req('POST', `/api/pro/avis/${r.data.id}/suivi`, { body: { action: 'masque', message: 'x' }, headers: asso })).status, 403);
+  assert.equal((await req('GET', `/api/avis/${r.data.id}`, { headers: asso })).status, 404, 'association : pas d\'accès à un avis non vérifié');
+  assert.ok(!(await req('GET', '/api/pro/avis', { headers: asso })).data.some((a) => a.id === r.data.id));
+  // Prise en charge ≠ vérification ; « retrouvé » interdit tant que le déclarant n'est pas vérifié.
+  assert.equal((await req('POST', `/api/pro/avis/${r.data.id}/suivi`, { body: { action: 'pris_en_charge' }, headers: police })).status, 201);
+  assert.equal((await req('GET', `/api/avis/${r.data.id}`)).status, 404, 'toujours en attente après prise en charge');
+  assert.equal((await req('POST', `/api/pro/avis/${r.data.id}/suivi`, { body: { action: 'retrouve' }, headers: police })).status, 409);
+  const trouve = await req('POST', '/api/avis', { body: avisValide({ statut: 'trouve', titre: 'Fillette trouvée', lien: undefined }) });
+  const rap = await req('POST', '/api/admin/rapprochements', { body: { perdu_id: r.data.id, trouve_id: trouve.data.id }, headers: A });
+  assert.equal(rap.status, 400, 'pas de rapprochement avec un avis non vérifié');
+  recus.length = 0;
+  const v = await req('POST', `/api/pro/avis/${r.data.id}/suivi`, { body: { action: 'verifie', message: 'Famille reçue au poste.' }, headers: police });
+  assert.equal(v.status, 201);
+  assert.ok(v.data.alertes >= 1);
+  assert.equal((await req('GET', `/api/avis/${r.data.id}`)).status, 200, 'publié');
+  await attendre(400);
+  assert.ok(recus.some((x) => x.chemin === '/push/voisin-fass'));
+  const pub = (await req('GET', `/api/avis/${r.data.id}`)).data;
+  assert.equal(pub.reference_plainte, undefined, 'référence de plainte jamais publique');
+  assert.equal(pub.compte_tel, undefined, 'téléphone du compte jamais public');
+  assert.ok((await req('GET', '/api/admin/journal', { headers: A })).data.some((j) => j.action === 'suivi_verifie' && j.avis_id === r.data.id));
+  globalThis.gendarmerie = police;
+  globalThis.association = asso;
+});
+
+test('accusations réservées à la Police et à la Gendarmerie', async () => {
+  const objet = { type: 'objet', statut: 'vole', age: '' };
+  for (const description of ['Ce voleur habite à Pikine.', 'Il m\'a agressé et a pris mon sac.', 'Cet individu m\'a volé mon téléphone.', 'Je dénonce mon voisin.']) {
+    const r = await req('POST', '/api/avis', { body: avisValide({ ...objet, titre: 'Téléphone', description }) });
+    assert.equal(r.status, 400, description);
+    assert.match(r.data.erreur, /Police et à la Gendarmerie/);
+  }
+  const ok = await req('POST', '/api/avis', { body: avisValide({ ...objet, titre: 'Téléphone Samsung noir', description: 'On m\'a volé mon téléphone au marché. Récompense.' }) });
+  assert.equal(ok.status, 201, 'décrire un vol sans accuser est permis');
+
+  // Avis de suspect : citoyen et hôpital refusés ; gendarmerie acceptée, sans alerte push.
+  const suspect = { type: 'suspect', statut: 'recherche', titre: 'Individu recherché', description: 'Recherché pour vol à main armée à Fass.', age: '' };
+  assert.equal((await req('POST', '/api/avis', { body: avisValide(suspect) })).status, 403);
+  const hopital = await orgConnectee({ nom: 'Hôpital Principal', type: 'hopital', telephone: '33 839 50 50', identifiant: 'hopital.principal', rayon: '' });
+  assert.equal((await req('POST', '/api/avis', { body: avisValide(suspect), headers: hopital })).status, 403);
+  const r = await req('POST', '/api/avis', { body: avisValide(suspect), headers: gendarmerie });
+  assert.equal(r.status, 201);
+  assert.equal(r.data.alertes, 0, 'jamais d\'alerte push pour un suspect');
+  const pub = (await req('GET', `/api/avis/${r.data.id}`)).data;
+  assert.deepEqual([pub.contact_nom, pub.org_nom], ['Brigade de Fass', 'Brigade de Fass'], 'contact : l\'unité seulement');
+  assert.equal((await req('POST', '/api/alertes', { body: { abonnement: abonnement('s'), lat: 14.69, lng: -17.45, rayon: 3, types: ['suspect'], zone: 'X' } })).status, 400);
+  globalThis.hopital = hopital;
+});
+
+test('véhicules volés : vérifier avant d\'acheter', async () => {
+  const v = await creer({ type: 'vehicule', statut: 'vole', titre: 'Moto Jakarta rouge', age: '', description: 'Volée devant la maison.',
+    immatriculation: 'dk-1234-ab', numero_serie: 'LBMPCJ123AB456789' });
+  const pub = (await req('GET', `/api/avis/${v.id}`)).data;
+  assert.equal(pub.immatriculation, 'DK-1234-AB');
+  assert.equal(pub.numero_serie, '•••6789', 'numéro de série masqué au public');
+  assert.deepEqual((await req('GET', '/api/verifier?numero=DK 1234 AB')).data.map((x) => x.id), [v.id]);
+  assert.deepEqual((await req('GET', '/api/verifier?numero=lbmpcj123ab456789')).data.map((x) => x.id), [v.id]);
+  assert.deepEqual((await req('GET', '/api/verifier?numero=6789')).status, 400, 'numéro partiel refusé');
+  assert.equal((await req('GET', '/api/verifier?numero=DK9999ZZ')).data.length, 0);
+  assert.equal((await req('POST', '/api/avis', { body: avisValide({ type: 'vehicule', statut: 'perdu', age: '' }) })).status, 400);
+  // Le téléphone volé est retrouvé : l'avis clos ne sort plus.
+  await req('POST', `/api/avis/${v.id}/resolu`, { body: {}, headers: { 'X-Token': v.token } });
+  assert.equal((await req('GET', '/api/verifier?numero=DK1234AB')).data.length, 0);
+});
+
+test('reconnaissance faciale : réservée aux autorités, indice seulement', async () => {
+  const P = { 'X-Admin': ADMIN };
+  // Photo d'objet montrant un visage : refusée (empêche de publier la photo d'un « suspect »).
+  const visageObjet = await req('POST', '/api/avis', { body: avisValide({ type: 'objet', statut: 'vole', titre: 'Sac', age: '', photo: visages.visage('b') }) });
+  assert.equal(visageObjet.status, 400);
+  assert.match(visageObjet.data.erreur, /visage/);
+
+  // Disparue avec une photo nette ; une autre avec une photo de groupe (inutilisable).
+  const perdue = await creer({ titre: 'Coumba, 25 ans', sexe: 'F', age: '25', lat: 14.70, lng: -17.44, photo: visages.visage('a') });
+  const groupe = await creer({ titre: 'Photo de groupe', sexe: 'F', age: '25', photo: visages.groupe() });
+  const autre = await creer({ titre: 'Rokhaya, 24 ans', sexe: 'F', age: '24', lat: 14.70, lng: -17.44, photo: visages.visage('c') });
+  await req('POST', '/api/recherche-photo', { body: { photo: image('B') } }); // attend la fin des analyses
+  await attendre(300);
+  const etat = async (id) => (await req('GET', `/api/avis/${id}`, { headers: P })).data.visage;
+  assert.equal(await etat(perdue.id), 1, 'visage analysé');
+  assert.equal(await etat(groupe.id), 2, 'plusieurs visages : non utilisé');
+
+  // Une personne trouvée (autre photo du même visage, âge mal estimé, ville éloignée).
+  await req('POST', '/api/pro/notifications', { body: { abonnement: abonnement('police-visage') }, headers: hopital });
+  recus.length = 0;
+  const t = await req('POST', '/api/avis', { body: avisValide({ statut: 'trouve', titre: 'Femme désorientée', sexe: 'F', age: '40',
+    lat: 14.79, lng: -16.93, photo: visages.visage('a', { marge: 0.9, decal: 20, echelle: 0.5, clair: 25, qualite: 70 }) }) });
+  assert.equal(t.status, 201);
+  assert.equal(t.data.prive, true);
+  assert.equal(t.data.alertes, 0);
+  assert.equal(Object.keys(t.data).filter((k) => /candidat|visage|resultat/.test(k)).length, 0, 'aucun résultat pour la personne qui signale');
+  await req('POST', '/api/recherche-photo', { body: { photo: image('B') } });
+  await attendre(400);
+  assert.deepEqual(recus.map((x) => x.chemin), ['/push/police-visage'], 'autorités alertées de la correspondance');
+
+  const dossier = (await req('GET', '/api/admin/rapprochements', { headers: A })).data.find((x) => x.id === t.data.id);
+  assert.equal(dossier.candidats[0].id, perdue.id, 'retrouvée malgré l\'âge mal estimé, grâce au visage');
+  assert.ok(dossier.candidats[0].visage_distance < 0.45, `distance ${dossier.candidats[0].visage_distance}`);
+  const rivale = dossier.candidats.find((c) => c.id === autre.id);
+  assert.ok(!rivale || rivale.visage_distance == null || rivale.visage_distance > dossier.candidats[0].visage_distance + 0.15);
+
+  // Aucune recherche de visage publique : la recherche par photo ignore les personnes.
+  const pub = await req('POST', '/api/recherche-photo', { body: { photo: visages.visage('a'), type: 'personne' } });
+  assert.ok(!pub.data.some((x) => x.type === 'personne'));
+  // Association : refusée. Hôpital : autorisé, journalisé.
+  assert.equal((await req('POST', '/api/pro/recherche-visage', { body: { photo: visages.visage('a') }, headers: association })).status, 403);
+  assert.equal((await req('POST', '/api/pro/recherche-visage', { body: { photo: visages.visage('a') } })).status, 401);
+  const rv = await req('POST', '/api/pro/recherche-visage', { body: { photo: visages.visage('a', { echelle: 0.6, clair: 15 }) }, headers: hopital });
+  assert.equal(rv.status, 200);
+  assert.equal(rv.data.resultats[0].id, perdue.id);
+  assert.ok((await req('GET', '/api/admin/journal', { headers: A })).data.some((j) => j.action === 'recherche_visage' && j.acteur.includes('Hôpital')));
+  assert.equal((await req('GET', `/api/avis/${t.data.id}`, { headers: association })).status, 404, 'confidentiel fermé aux associations');
+
+  // Cas clos : le descripteur du visage est effacé.
+  await req('POST', `/api/avis/${perdue.id}/resolu`, { body: {}, headers: { 'X-Token': perdue.token } });
+  const apres = await req('POST', '/api/pro/recherche-visage', { body: { photo: visages.visage('a') }, headers: hopital });
+  assert.ok(!apres.data.resultats.some((x) => x.id === perdue.id), 'données biométriques effacées');
 });
 
 test('limite anti-spam des publications', async () => {

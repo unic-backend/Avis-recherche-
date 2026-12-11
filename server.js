@@ -6,6 +6,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const webpush = require('web-push');
 const vision = require('./vision');
+const sms = require('./sms');
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -14,8 +15,23 @@ const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 const REPORTS_TO_HIDE = 3;
 const MAX_PHOTO_BYTES = 3 * 1024 * 1024;
 const MAX_THUMB_BYTES = 400 * 1024;
-const TYPES = ['personne', 'animal', 'objet'];
-const STATUTS = ['perdu', 'trouve'];
+const TYPES = ['personne', 'animal', 'objet', 'vehicule', 'suspect'];
+const STATUTS = ['perdu', 'trouve', 'vole', 'recherche'];
+// Situations possibles par catégorie. « suspect » : avis de recherche réservé à la Police et à la Gendarmerie.
+const STATUTS_PAR_TYPE = {
+  personne: ['perdu', 'trouve'], animal: ['perdu', 'trouve', 'vole'], objet: ['perdu', 'trouve', 'vole'],
+  vehicule: ['vole', 'trouve'], suspect: ['recherche'],
+};
+const TYPES_ALERTES = ['personne', 'animal', 'objet', 'vehicule']; // jamais d'alerte push pour un suspect (risque de lynchage)
+const ORG_SUSPECTS = ['police', 'gendarmerie'];
+// Organisations autorisées à voir les signalements confidentiels et à utiliser la reconnaissance faciale.
+const ORG_SENSIBLES = ['police', 'gendarmerie', 'hopital', 'enfance'];
+// Organisations habilitées à vérifier (et donc publier) une disparition signalée par un particulier.
+const ORG_VERIFICATEURS = ['police', 'gendarmerie', 'enfance'];
+const LIENS = ['parent', 'fratrie', 'conjoint', 'famille', 'proche', 'autre'];
+const SESSION_COMPTE_JOURS = 30;
+const SEUIL_VISAGE = 0.6;        // distance au-delà : visages différents
+const SEUIL_VISAGE_FORT = 0.45;  // en dessous : ressemblance forte, les autorités sont alertées
 const RAYONS_KM = [1, 3, 5, 10, 25, 50];
 const ORG_TYPES = ['police', 'gendarmerie', 'hopital', 'enfance', 'association'];
 const ORG_RAYONS_KM = [5, 10, 25, 50, 100]; // null = compétence nationale
@@ -41,8 +57,8 @@ db.exec(`
   PRAGMA busy_timeout = 5000;
   CREATE TABLE IF NOT EXISTS avis (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    type TEXT NOT NULL CHECK (type IN ('personne','animal','objet')),
-    statut TEXT NOT NULL CHECK (statut IN ('perdu','trouve')),
+    type TEXT NOT NULL CHECK (type IN ('personne','animal','objet','vehicule','suspect')),
+    statut TEXT NOT NULL CHECK (statut IN ('perdu','trouve','vole','recherche')),
     titre TEXT NOT NULL,
     description TEXT NOT NULL,
     age INTEGER,
@@ -135,16 +151,94 @@ db.exec(`
     avis_id INTEGER PRIMARY KEY REFERENCES avis(id) ON DELETE CASCADE,
     vecteur BLOB NOT NULL
   );
+  -- Données biométriques : descripteur numérique du visage (jamais l'image), effacé dès que le cas est clos.
+  CREATE TABLE IF NOT EXISTS visages (
+    avis_id INTEGER PRIMARY KEY REFERENCES avis(id) ON DELETE CASCADE,
+    descripteur BLOB NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS utilisateurs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    telephone TEXT NOT NULL UNIQUE,
+    nom TEXT NOT NULL,
+    bloque INTEGER NOT NULL DEFAULT 0,
+    cree_le TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS codes_sms (
+    telephone TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL,
+    expire_le TEXT NOT NULL,
+    essais INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS sessions_compte (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES utilisateurs(id) ON DELETE CASCADE,
+    expire_le TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS abonnements_org (
+    org_id INTEGER NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+    endpoint TEXT NOT NULL,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    PRIMARY KEY (org_id, endpoint)
+  );
+  -- Journal des accès sensibles (données confidentielles, reconnaissance faciale, modération).
+  CREATE TABLE IF NOT EXISTS journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    acteur TEXT NOT NULL,
+    action TEXT NOT NULL,
+    avis_id INTEGER,
+    detail TEXT,
+    cree_le TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 // Migrations : colonnes ajoutées après la première version.
 const colonnes = new Set(db.prepare('PRAGMA table_info(avis)').all().map((c) => c.name));
 for (const [nom, def] of [['protege', 'INTEGER NOT NULL DEFAULT 0'], ['lat', 'REAL'], ['lng', 'REAL'],
   ['masque', 'INTEGER NOT NULL DEFAULT 0'], ['org_id', 'INTEGER'], ['sexe', 'TEXT'], ['taille_cm', 'INTEGER'],
-  ['vetements', 'TEXT'], ['contact_public', 'INTEGER NOT NULL DEFAULT 1']]) {
+  ['vetements', 'TEXT'], ['contact_public', 'INTEGER NOT NULL DEFAULT 1'], ['user_id', 'INTEGER'],
+  ['immatriculation', 'TEXT'], ['numero_serie', 'TEXT'], ['immat_norm', 'TEXT'], ['serie_norm', 'TEXT'],
+  ['reference_plainte', 'TEXT'], ['lien', 'TEXT'], ['verifie', 'INTEGER NOT NULL DEFAULT 1'],
+  ['a_confirmer', 'INTEGER NOT NULL DEFAULT 0'], ['visage', 'INTEGER']]) {
   if (!colonnes.has(nom)) db.exec(`ALTER TABLE avis ADD COLUMN ${nom} ${def}`);
 }
-db.exec('CREATE INDEX IF NOT EXISTS idx_avis_pos ON avis (lat, lng)');
+// Anciennes bases : les contraintes CHECK (catégories, situations) ne s'élargissent qu'en reconstruisant la table.
+{
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'avis'").get().sql;
+  if (!sql.includes("'vehicule'")) {
+    const neuf = sql.replace(/^CREATE TABLE "?avis"?/, 'CREATE TABLE avis_neuf')
+      .replace("CHECK (type IN ('personne','animal','objet'))", "CHECK (type IN ('personne','animal','objet','vehicule','suspect'))")
+      .replace("CHECK (statut IN ('perdu','trouve'))", "CHECK (statut IN ('perdu','trouve','vole','recherche'))");
+    if (!neuf.includes("'vehicule'") || !neuf.includes("'vole'") || !neuf.startsWith('CREATE TABLE avis_neuf')) {
+      throw new Error('Migration de la table avis impossible : schéma inattendu.');
+    }
+    db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.exec(`BEGIN; ${neuf}; INSERT INTO avis_neuf SELECT * FROM avis; DROP TABLE avis;
+        ALTER TABLE avis_neuf RENAME TO avis; COMMIT;`);
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON');
+    }
+    if (db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Migration : clés étrangères invalides.');
+  }
+}
+db.exec(`CREATE INDEX IF NOT EXISTS idx_avis_resolu_date ON avis (resolu, cree_le DESC);
+  CREATE INDEX IF NOT EXISTS idx_avis_pos ON avis (lat, lng);
+  CREATE INDEX IF NOT EXISTS idx_avis_immat ON avis (immat_norm);
+  CREATE INDEX IF NOT EXISTS idx_avis_serie ON avis (serie_norm);
+  CREATE INDEX IF NOT EXISTS idx_avis_user ON avis (user_id);`);
+
+// Secret serveur (codes SMS) : variable d'environnement, sinon généré une fois et conservé.
+const SECRET = process.env.SECRET || (() => {
+  const fichier = path.join(DATA_DIR, 'secret.key');
+  if (fs.existsSync(fichier)) return fs.readFileSync(fichier, 'utf8');
+  const s = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(fichier, s, { mode: 0o600 });
+  return s;
+})();
 
 // Clés VAPID (notifications push) : variables d'environnement, sinon générées une fois et conservées.
 const VAPID = (() => {
@@ -164,10 +258,13 @@ webpush.setVapidDetails(process.env.VAPID_SUBJECT || 'mailto:alertes@example.org
 // Protection des personnes : un signalement de personne trouvée, ou une recherche de personne
 // close, n'est jamais public (photo et coordonnées réservées aux autorités, à l'admin et à la famille).
 const PRIVE = `(type = 'personne' AND (statut = 'trouve' OR resolu = 1))`;
-const VISIBLE = `(masque = 0 AND NOT ${PRIVE} AND (signalements < ${REPORTS_TO_HIDE} OR protege = 1))`;
-// Colonnes publiques : le téléphone n'apparaît que si la famille l'a accepté.
+// Une disparition publiée par un particulier n'est visible qu'après vérification par une autorité (verifie = 1).
+const VISIBLE = `(masque = 0 AND verifie = 1 AND NOT ${PRIVE} AND (signalements < ${REPORTS_TO_HIDE} OR protege = 1))`;
+// Colonnes publiques : le téléphone n'apparaît que si la famille l'a accepté ; le numéro de série est masqué
+// (on le vérifie en le saisissant en entier, voir /api/verifier).
 const PUBLIC_COLS = `avis.id, type, statut, titre, description, age, sexe, taille_cm, vetements, ville, lieu, date_evenement,
   photo, contact_nom, CASE WHEN contact_public = 1 THEN contact_tel END AS contact_tel, contact_public,
+  immatriculation, CASE WHEN numero_serie IS NOT NULL THEN '•••' || substr(numero_serie, -4) END AS numero_serie,
   resolu, lat, lng, avis.cree_le,
   (SELECT o.nom FROM organisations o WHERE o.id = avis.org_id) AS org_nom,
   (SELECT o.type FROM organisations o WHERE o.id = avis.org_id) AS org_type,
@@ -175,12 +272,17 @@ const PUBLIC_COLS = `avis.id, type, statut, titre, description, age, sexe, taill
 
 // Colonnes complètes (autorités, admin, famille) : téléphone toujours présent.
 const ALL_COLS = PUBLIC_COLS.replace('CASE WHEN contact_public = 1 THEN contact_tel END AS contact_tel', 'contact_tel')
-  + `, (${PRIVE}) AS prive`;
+  .replace("CASE WHEN numero_serie IS NOT NULL THEN '•••' || substr(numero_serie, -4) END AS numero_serie", 'numero_serie')
+  + `, (${PRIVE}) AS prive, verifie, a_confirmer, visage, reference_plainte, lien, user_id,
+  (SELECT u.nom FROM utilisateurs u WHERE u.id = avis.user_id) AS compte_nom,
+  (SELECT u.telephone FROM utilisateurs u WHERE u.id = avis.user_id) AS compte_tel`;
+if (ALL_COLS.includes('CASE WHEN')) throw new Error('ALL_COLS : colonne masquée oubliée.');
 
 const stmt = {
   avisVisible: db.prepare(`SELECT ${PUBLIC_COLS} FROM avis WHERE id = ? AND ${VISIBLE}`),
   avisComplet: db.prepare(`SELECT ${ALL_COLS}, masque, signalements FROM avis WHERE id = ?`),
-  avisPrive: db.prepare('SELECT id, photo, token_hash FROM avis WHERE id = ?'),
+  avisPrive: db.prepare(`SELECT id, type, statut, titre, ville, photo, token_hash, user_id, org_id, verifie, resolu,
+    (${PRIVE}) AS prive FROM avis WHERE id = ?`),
   supprimer: db.prepare('DELETE FROM avis WHERE id = ?'),
 };
 
@@ -202,6 +304,42 @@ function texte(v, { min = 0, max }) {
   if (s.length < min || s.length > max) return undefined;
   return s || null;
 }
+
+// Téléphone au format international. 9 chiffres commençant par 7 ou 3 : numéro sénégalais.
+function normaliserTel(v) {
+  if (typeof v !== 'string') return null;
+  let t = v.replace(/[\s.\-()]/g, '');
+  if (t.startsWith('00')) t = '+' + t.slice(2);
+  if (/^[37]\d{8}$/.test(t)) t = '+221' + t;
+  return /^\+[1-9]\d{7,14}$/.test(t) ? t : null;
+}
+
+// Plaque, châssis, IMEI, numéro de série : lettres et chiffres seulement, en majuscules.
+const normaliserNumero = (v) => (typeof v === 'string' ? v.toUpperCase().replace(/[^A-Z0-9]/g, '') : '');
+
+const sansAccents = (s) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+
+// Accuser ou désigner un coupable est réservé à la Police et à la Gendarmerie.
+// « On m'a volé ma moto » est accepté ; « ce voleur », « il m'a agressé » ne le sont pas.
+const ACCUSATIONS = [
+  /\b(voleur|voleuse|voleurs|agresseur|agresseuse|agresseurs|escroc|escrocs|arnaqueur|arnaqueuse|arnaqueurs|violeur|kidnappeur|ravisseur|ravisseuse|malfaiteur|malfaiteurs|bandit|bandits|criminel|criminelle|criminels|delinquant|delinquante|suspect|suspecte|suspects|coupable|coupables|complice|complices|pickpocket|braqueur|braqueurs)\b/,
+  /\b(il|elle|ils|elles|cet homme|cette femme|ce monsieur|cette dame|ce garcon|cette fille|ce jeune|cet individu|cette personne|ces individus|ces jeunes|mon voisin|ma voisine|mon ex|le nomme|la nommee)\s+(m'|nous |l'|les |lui )?(a|ont|aurait|auraient)\s+(vole|volee|agresse|agressee|frappe|frappee|escroque|arnaque|viole|violee|menace|kidnappe|enleve|enlevee|poignarde|attaque|tue|blesse|braque|cambriole|depouille)\b/,
+  /\b(c'est lui|c'est elle|c'est eux|je l'accuse|j'accuse|je denonce|a denoncer|recherche pour (vol|agression|meurtre|viol|escroquerie))\b/,
+];
+const accusation = (...textes) => {
+  const t = sansAccents(textes.filter(Boolean).join(' \n '));
+  return ACCUSATIONS.some((r) => r.test(t));
+};
+
+const hmac = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('hex');
+
+// Journal des accès sensibles.
+const stmtJournal = db.prepare('INSERT INTO journal (acteur, action, avis_id, detail) VALUES (?, ?, ?, ?)');
+const acteur = (req) => (req.org ? `org:${req.org.id} ${req.org.nom}` : req.user ? `compte:${req.user.id}` : 'admin');
+const journal = (req, action, avisId = null, detail = null) => stmtJournal.run(acteur(req), action, avisId, detail);
+
+// Cas clos : les données biométriques ne sont plus nécessaires, elles sont effacées.
+const effacerVisage = (avisId) => db.prepare('DELETE FROM visages WHERE avis_id = ?').run(avisId);
 
 function decoderJpeg(dataUrl, maxBytes) {
   const m = typeof dataUrl === 'string' && /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
@@ -278,6 +416,7 @@ async function envoyerPush(sub, payload, urgency = 'normal') {
     if (err.statusCode === 404 || err.statusCode === 410) {
       db.prepare('DELETE FROM abonnements WHERE endpoint = ?').run(sub.endpoint);
       db.prepare('DELETE FROM suivi_famille WHERE endpoint = ?').run(sub.endpoint);
+      db.prepare('DELETE FROM abonnements_org WHERE endpoint = ?').run(sub.endpoint);
     } else console.error('push', err.statusCode || err.message);
   }
 }
@@ -290,8 +429,18 @@ function notifierFamille(avisId, payload, urgency = 'high') {
   return subs.length;
 }
 
+// Prévient les autorités compétentes pour la zone de l'avis (avis à vérifier, correspondance de visage…).
+function alerterAutorites(a, payload, urgency = 'high', types = ORG_TYPES) {
+  const subs = db.prepare(`SELECT o.lat AS olat, o.lng AS olng, o.rayon_km, o.type, s.* FROM abonnements_org s
+    JOIN organisations o ON o.id = s.org_id WHERE o.actif = 1`).all()
+    .filter((s) => types.includes(s.type) && (!s.rayon_km || a.lat == null || distanceKm({ lat: s.olat, lng: s.olng }, a) <= s.rayon_km));
+  Promise.allSettled(subs.map((s) => envoyerPush(s, { url: '/#/pro', tag: `pro-${a.id}`, ...payload }, urgency))).catch(() => {});
+  return subs.length;
+}
+
 function destinataires(a) {
-  if (a.prive) return []; // jamais d'alerte publique pour une personne trouvée
+  // Jamais d'alerte publique pour une personne trouvée, un avis non vérifié ou un suspect.
+  if (a.prive || !a.verifie || !TYPES_ALERTES.includes(a.type)) return [];
   const max = RAYONS_KM.at(-1);
   const proches = new Map();
   for (const s of db.prepare('SELECT * FROM abonnements WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?').all(...boite(a, max))) {
@@ -305,15 +454,14 @@ function destinataires(a) {
 }
 
 async function diffuser(a, liste) {
-  const titres = {
-    personne: a.statut === 'perdu' ? '🚨 Personne disparue' : '🙋 Personne trouvée',
-    animal: a.statut === 'perdu' ? '🐾 Animal perdu' : '🐾 Animal trouvé',
-    objet: a.statut === 'perdu' ? '📦 Objet perdu' : '📦 Objet trouvé',
-  };
+  const icones = { personne: '🚨', animal: '🐾', objet: '📦', vehicule: '🚗' };
+  const noms = { personne: 'Personne', animal: 'Animal', objet: 'Objet', vehicule: 'Véhicule' };
+  const etats = { perdu: a.type === 'personne' ? 'disparue' : 'perdu', trouve: 'trouvé', vole: 'volé' };
+  const titre = `${icones[a.type]} ${noms[a.type]} ${etats[a.statut]}`.replace('Personne trouvé', 'Personne trouvée');
   const urgence = a.type === 'personne' && a.statut === 'perdu' ? 'high' : 'normal';
   for (let i = 0; i < liste.length; i += 50) {
     await Promise.allSettled(liste.slice(i, i + 50).map(({ s, d }) => envoyerPush(s, {
-      title: `${titres[a.type]} — ${a.ville}`,
+      title: `${titre} — ${a.ville}`,
       body: `${a.titre}${d < 1 ? ' · à moins d\'1 km' : ` · à ${Math.round(d)} km`} de votre zone « ${s.zone} »`,
       url: `/avis/${a.id}`,
       tag: `avis-${a.id}`,
@@ -322,8 +470,16 @@ async function diffuser(a, liste) {
   }
 }
 
-// ---------- Recherche visuelle (objets et animaux) ----------
-const TYPES_VISUELS = ['objet', 'animal'];
+// Envoie les alertes de zone d'un avis (à la publication, ou à sa vérification par une autorité).
+function lancerDiffusion(a, req) {
+  let liste = destinataires(a);
+  if (liste.length && req && !req.org && !quotaDiffusion(req.ip)) liste = [];
+  if (liste.length) diffuser(a, liste).catch((err) => console.error('diffusion', err));
+  return liste.length;
+}
+
+// ---------- Recherche visuelle (objets, animaux, véhicules) ----------
+const TYPES_VISUELS = ['objet', 'animal', 'vehicule'];
 
 // Calcule l'empreinte de la photo, puis prévient les propriétaires d'objets perdus qui ressemblent à un objet trouvé.
 async function indexerPhoto(a) {
@@ -333,7 +489,8 @@ async function indexerPhoto(a) {
   for (const r of ressemblances(v, { type: a.type, statut: 'perdu', exclure: a.id })) {
     if (r.score < SEUIL_ALERTE_OBJET) break;
     notifierFamille(r.id, {
-      title: a.type === 'animal' ? '🐾 Un animal qui ressemble au vôtre a été trouvé' : '📦 Un objet qui ressemble au vôtre a été trouvé',
+      title: { animal: '🐾 Un animal qui ressemble au vôtre a été trouvé', vehicule: '🚗 Un véhicule qui ressemble au vôtre a été trouvé' }[a.type]
+        || '📦 Un objet qui ressemble au vôtre a été trouvé',
       body: `${a.titre} — ${a.ville}. Vérifiez la photo.`,
       url: `/avis/${a.id}`,
       tag: `ressemblance-${r.id}-${a.id}`,
@@ -344,7 +501,7 @@ async function indexerPhoto(a) {
 function ressemblances(v, { type, statut, exclure = 0, limite = 12 }) {
   const where = [VISIBLE, 'resolu = 0', 'avis.id != ?'];
   const params = [exclure];
-  if (TYPES_VISUELS.includes(type)) { where.push('type = ?'); params.push(type); } else where.push(`type IN ('objet','animal')`);
+  if (TYPES_VISUELS.includes(type)) { where.push('type = ?'); params.push(type); } else where.push(`type IN ('objet','animal','vehicule')`);
   if (STATUTS.includes(statut)) { where.push('statut = ?'); params.push(statut); }
   const rows = db.prepare(`SELECT ${PUBLIC_COLS}, e.vecteur FROM avis JOIN empreintes e ON e.avis_id = avis.id
     WHERE ${where.join(' AND ')}`).all(...params);
@@ -355,36 +512,85 @@ function ressemblances(v, { type, statut, exclure = 0, limite = 12 }) {
     .slice(0, limite);
 }
 
+// ---------- Reconnaissance faciale (réservée aux autorités) ----------
+// Règles de sécurité :
+// - aucune recherche par visage n'est ouverte au public ; la personne qui signale ne voit jamais de résultat
+//   (un ravisseur saurait sinon que l'enfant qu'il détient est recherché) ;
+// - un résultat n'est qu'un indice : seule une autorité confirme, après vérification d'identité ;
+// - seul le descripteur numérique est conservé, et il est effacé quand le cas est clos.
+const lireVisage = (id) => {
+  const r = db.prepare('SELECT descripteur FROM visages WHERE avis_id = ?').get(id);
+  return r ? vision.depuisBlob(r.descripteur) : null;
+};
+
+// Personnes (disparues ou trouvées) dont le visage ressemble au descripteur donné.
+function visagesProches(d, { statut, exclure = 0, limite = 10 }) {
+  return db.prepare(`SELECT ${ALL_COLS}, v.descripteur FROM avis JOIN visages v ON v.avis_id = avis.id
+      WHERE type = 'personne' AND statut = ? AND resolu = 0 AND masque = 0 AND avis.id != ?`).all(statut, exclure)
+    .map(({ descripteur, ...a }) => ({ ...a, visage_distance: Math.round(vision.distanceVisage(d, vision.depuisBlob(descripteur)) * 100) / 100 }))
+    .filter((a) => a.visage_distance < SEUIL_VISAGE)
+    .sort((x, y) => x.visage_distance - y.visage_distance)
+    .slice(0, limite);
+}
+
+// Analyse la photo d'une personne. visage : 0 = aucun visage net, 1 = analysé, 2 = plusieurs visages (non utilisable).
+async function indexerVisage(a) {
+  const { nb, descripteur } = await vision.visage(fs.readFileSync(fichiersPhoto(a.photo)[0]));
+  db.prepare('UPDATE avis SET visage = ? WHERE id = ?').run(nb === 0 ? 0 : nb === 1 ? 1 : 2, a.id);
+  if (!descripteur) return;
+  db.prepare('INSERT OR REPLACE INTO visages (avis_id, descripteur) VALUES (?, ?)').run(a.id, vision.versBlob(descripteur));
+  const fort = visagesProches(descripteur, { statut: a.statut === 'trouve' ? 'perdu' : 'trouve', exclure: a.id })
+    .filter((x) => x.visage_distance < SEUIL_VISAGE_FORT);
+  if (fort.length) {
+    // Pas de nom ni de photo dans la notification : seulement une invitation à vérifier.
+    alerterAutorites(a, { title: '⚠️ Correspondance possible à vérifier', body: `Une ressemblance de visage concerne un avis à ${a.ville}. Ouvrez votre tableau de bord.` },
+      'high', ORG_SENSIBLES);
+  }
+}
+
 // ---------- Rapprochement personnes trouvées ↔ disparues ----------
-// Score sur 100 : sexe, âge, taille, distance et dates compatibles. Les incompatibilités nettes excluent.
+// Score sur 100 : sexe, âge, taille, distance et dates compatibles. Les incompatibilités nettes excluent,
+// sauf si le visage est très ressemblant (âge et taille d'une personne trouvée ne sont que des estimations).
+// Le visage ajoute jusqu'à 50 points.
 function candidats(t, limite = 5) {
+  const vt = lireVisage(t.id);
   const where = [`type = 'personne'`, `statut = 'perdu'`, 'resolu = 0', 'masque = 0'];
   const params = [];
-  if (t.lat != null) { where.push('lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?'); params.push(...boite(t, 150)); }
+  // Avec un visage, on cherche dans tout le pays : la personne a pu être emmenée loin.
+  if (t.lat != null && !vt) { where.push('lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?'); params.push(...boite(t, 150)); }
   const jour = (d) => Date.parse(String(d).slice(0, 10)) / 864e5;
-  return db.prepare(`SELECT ${ALL_COLS} FROM avis WHERE ${where.join(' AND ')} LIMIT 2000`).all(...params)
-    .map((p) => {
+  return db.prepare(`SELECT ${ALL_COLS}, v.descripteur FROM avis LEFT JOIN visages v ON v.avis_id = avis.id
+      WHERE ${where.join(' AND ')} LIMIT 5000`).all(...params)
+    .map(({ descripteur, ...p }) => {
+      const dv = vt && descripteur ? vision.distanceVisage(vt, vision.depuisBlob(descripteur)) : null;
+      const visageFort = dv != null && dv < SEUIL_VISAGE_FORT;
       let score = 0;
-      if (t.sexe && p.sexe) { if (t.sexe !== p.sexe) return null; score += 25; }
+      let exclu = false;
+      if (t.sexe && p.sexe) { if (t.sexe !== p.sexe) exclu = true; else score += 25; }
       if (t.age != null && p.age != null) {
         const ecart = Math.abs(t.age - p.age);
-        if (ecart > 8) return null;
-        score += 25 * (1 - ecart / 8);
+        if (ecart > 8) exclu = true; else score += 25 * (1 - ecart / 8);
       }
       if (t.taille_cm && p.taille_cm) {
         const ecart = Math.abs(t.taille_cm - p.taille_cm);
-        if (ecart > 25) return null;
-        score += 10 * Math.max(0, 1 - ecart / 15);
+        if (ecart > 25) exclu = true; else score += 10 * Math.max(0, 1 - ecart / 15);
       }
       const km = t.lat != null && p.lat != null ? distanceKm(t, p) : null;
       if (km != null) score += 25 * Math.max(0, 1 - km / 100);
+      if (km != null && km > 150 && !visageFort) return null;
       const jours = jour(t.date_evenement) - jour(p.date_evenement);
-      if (jours < -2) return null; // trouvé avant d'avoir disparu
-      score += 15 * Math.max(0, 1 - jours / 180);
-      return { ...p, score: Math.round(score), distance_km: km == null ? null : Math.round(km * 10) / 10 };
+      if (jours < -2) exclu = true; // trouvé avant d'avoir disparu
+      else score += 15 * Math.max(0, 1 - jours / 180);
+      if (exclu && !visageFort) return null;
+      const bonus = dv == null ? 0 : 50 * Math.min(1, Math.max(0, (SEUIL_VISAGE - dv) / (SEUIL_VISAGE - 0.35)));
+      return {
+        ...p, score: Math.round(score), score_total: Math.round(score + bonus),
+        visage_distance: dv == null ? null : Math.round(dv * 100) / 100,
+        distance_km: km == null ? null : Math.round(km * 10) / 10,
+      };
     })
     .filter(Boolean)
-    .sort((x, y) => y.score - x.score)
+    .sort((x, y) => y.score_total - x.score_total)
     .slice(0, limite);
 }
 
@@ -398,21 +604,31 @@ function aRapprocher(org) {
     .map((t) => ({ ...t, candidats: candidats(t) }));
 }
 
-function confirmerRapprochement(perduId, trouveId, org) {
+// L'autorité indique que la personne est retrouvée : la recherche reste ouverte tant que la famille
+// n'a pas confirmé elle-même sur le site (a_confirmer = 1). Le signalement « trouvé » est traité.
+function confirmerRapprochement(req, perduId, trouveId) {
+  const org = req.org || null;
   const p = stmt.avisComplet.get(perduId);
   const t = stmt.avisComplet.get(trouveId);
-  if (!p || !t || p.type !== 'personne' || t.type !== 'personne' || p.statut !== 'perdu' || t.statut !== 'trouve') return false;
+  if (!p || !t || p.type !== 'personne' || t.type !== 'personne' || p.statut !== 'perdu' || t.statut !== 'trouve'
+    || p.resolu || t.resolu || p.masque) return 'Rapprochement impossible.';
+  // Un avis non vérifié peut être un faux, déposé pour localiser un enfant : jamais de « retrouvé » sans vérification.
+  if (!p.verifie) return 'Vérifiez d\'abord l\'identité du déclarant de cette disparition (avis en attente).';
   db.prepare('INSERT INTO rapprochements (perdu_id, trouve_id, org_id) VALUES (?, ?, ?)').run(p.id, t.id, org?.id ?? null);
-  db.prepare('UPDATE avis SET resolu = 1, protege = 1 WHERE id IN (?, ?)').run(p.id, t.id);
+  db.prepare('UPDATE avis SET a_confirmer = 1, protege = 1 WHERE id = ?').run(p.id);
+  db.prepare('UPDATE avis SET resolu = 1, protege = 1 WHERE id = ?').run(t.id);
+  effacerVisage(t.id);
+  const contact = org ? `${org.nom}, ${org.telephone}` : 'la police (17)';
   if (org) {
     db.prepare(`INSERT INTO suivis (avis_id, org_id, action, message) VALUES (?, ?, 'retrouve', ?)`)
-      .run(p.id, org.id, `Personne retrouvée (rapprochement confirmé). Contact : ${org.nom}, ${org.telephone}.`);
+      .run(p.id, org.id, `Personne peut-être retrouvée. Contact : ${contact}. La famille doit confirmer sur le site.`);
   }
+  journal(req, 'rapprochement', p.id, `trouvé #${t.id}`);
   notifierFamille(p.id, {
-    title: '🎉 Votre proche a été retrouvé(e)',
-    body: org ? `Contactez ${org.nom} au ${org.telephone}.` : 'Contactez la police au 17 pour les démarches.',
+    title: '🎉 Votre proche a peut-être été retrouvé(e)',
+    body: `Contactez ${contact}, puis confirmez sur le site. Sans confirmation, la recherche continue.`,
   });
-  return true;
+  return null;
 }
 
 const echapperHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -458,10 +674,99 @@ function lireCookie(req, nom) {
 }
 const stmtSession = db.prepare(`SELECT o.* FROM sessions s JOIN organisations o ON o.id = s.org_id
   WHERE s.token_hash = ? AND s.expire_le > datetime('now') AND o.actif = 1`);
+const stmtSessionCompte = db.prepare(`SELECT u.* FROM sessions_compte s JOIN utilisateurs u ON u.id = s.user_id
+  WHERE s.token_hash = ? AND s.expire_le > datetime('now') AND u.bloque = 0`);
 app.use('/api', (req, res, next) => {
   const t = lireCookie(req, 'session');
   req.org = t ? stmtSession.get(sha256(t).toString('hex')) || null : null;
+  const c = lireCookie(req, 'compte');
+  req.user = c ? stmtSessionCompte.get(sha256(c).toString('hex')) || null : null;
   next();
+});
+
+// ---------- Comptes citoyens : identité vérifiée par SMS ----------
+// Au Sénégal, chaque carte SIM est enregistrée avec une pièce d'identité : un numéro vérifié rattache
+// chaque avis à une personne réelle, que la justice peut identifier en cas d'abus. Gratuit pour l'usager.
+const quotaCodesParTel = quota(3, 15 * 60 * 1000);
+// Plafond par jour : limite les essais de code sur un même numéro (5 essais × 10 codes) et le coût des SMS.
+const quotaCodesParTelJour = quota(10, 24 * 60 * 60 * 1000);
+const quotaSmsJour = quota(Number(process.env.SMS_MAX_JOUR) || 3000, 24 * 60 * 60 * 1000);
+// Indicatifs acceptés (anti-fraude aux SMS internationaux surtaxés). Par défaut : Sénégal.
+const INDICATIFS_SMS = (process.env.SMS_INDICATIFS || '+221').split(',').map((x) => x.trim()).filter(Boolean);
+const comptePublic = (u) => ({ id: u.id, nom: u.nom, telephone: u.telephone });
+
+app.post('/api/compte/code', limiteur(10, 60 * 60 * 1000), async (req, res) => {
+  const tel = normaliserTel(req.body?.telephone);
+  if (!tel) return res.status(400).json({ erreur: 'Numéro de téléphone invalide.' });
+  if (!INDICATIFS_SMS.some((i) => tel.startsWith(i))) return res.status(400).json({ erreur: 'Seuls les numéros sénégalais sont acceptés.' });
+  if (db.prepare('SELECT 1 FROM utilisateurs WHERE telephone = ? AND bloque = 1').get(tel)) {
+    return res.status(403).json({ erreur: 'Ce compte est suspendu. Contactez l\'équipe de la plateforme.' });
+  }
+  if (!quotaCodesParTel(tel)) return res.status(429).json({ erreur: 'Trop de codes demandés pour ce numéro. Réessayez dans 15 minutes.' });
+  if (!quotaCodesParTelJour(tel)) return res.status(429).json({ erreur: 'Trop de codes demandés pour ce numéro aujourd\'hui. Réessayez demain.' });
+  if (!quotaSmsJour('global')) return res.status(503).json({ erreur: 'Service très sollicité. Réessayez plus tard.' });
+  const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
+  db.prepare(`INSERT OR REPLACE INTO codes_sms (telephone, code_hash, expire_le, essais)
+    VALUES (?, ?, datetime('now', '+10 minutes'), 0)`).run(tel, hmac(`${tel}:${code}`));
+  try {
+    await sms.envoyerSms(tel, `Avis de recherche : votre code est ${code}. Ne le communiquez a personne, meme a un agent.`);
+  } catch (err) {
+    console.error('sms', err.message);
+    db.prepare('DELETE FROM codes_sms WHERE telephone = ?').run(tel);
+    return res.status(503).json({ erreur: 'Envoi du SMS impossible pour le moment. Réessayez plus tard.' });
+  }
+  res.json({ ok: true, telephone: tel });
+});
+
+app.post('/api/compte/connexion', limiteur(30, 15 * 60 * 1000), (req, res) => {
+  const tel = normaliserTel(req.body?.telephone);
+  const code = typeof req.body?.code === 'string' ? req.body.code.replace(/\s/g, '') : '';
+  const row = tel && db.prepare("SELECT * FROM codes_sms WHERE telephone = ? AND expire_le > datetime('now')").get(tel);
+  if (!row || !/^\d{6}$/.test(code)) return res.status(400).json({ erreur: 'Code invalide ou expiré. Demandez un nouveau code.' });
+  if (!crypto.timingSafeEqual(Buffer.from(row.code_hash, 'hex'), Buffer.from(hmac(`${tel}:${code}`), 'hex'))) {
+    // 5 essais au maximum par code : deviner un code à 6 chiffres devient impossible.
+    if (row.essais + 1 >= 5) db.prepare('DELETE FROM codes_sms WHERE telephone = ?').run(tel);
+    else db.prepare('UPDATE codes_sms SET essais = essais + 1 WHERE telephone = ?').run(tel);
+    return res.status(400).json({ erreur: 'Code incorrect.' });
+  }
+  let u = db.prepare('SELECT * FROM utilisateurs WHERE telephone = ?').get(tel);
+  if (u?.bloque) return res.status(403).json({ erreur: 'Ce compte est suspendu.' });
+  if (!u) {
+    // Nouveau compte : prénom et nom obligatoires (le code reste valable le temps de les saisir).
+    const nom = texte(req.body?.nom, { min: 3, max: 80 });
+    if (!nom || !/\S+\s+\S+/.test(nom)) return res.status(400).json({ erreur: 'Indiquez votre prénom et votre nom.', nom_requis: true });
+    const { lastInsertRowid } = db.prepare('INSERT INTO utilisateurs (telephone, nom) VALUES (?, ?)').run(tel, nom);
+    u = db.prepare('SELECT * FROM utilisateurs WHERE id = ?').get(Number(lastInsertRowid));
+  }
+  db.prepare('DELETE FROM codes_sms WHERE telephone = ?').run(tel);
+  db.prepare("DELETE FROM sessions_compte WHERE expire_le <= datetime('now')").run();
+  const token = crypto.randomBytes(32).toString('base64url');
+  db.prepare(`INSERT INTO sessions_compte (token_hash, user_id, expire_le) VALUES (?, ?, datetime('now', '+${SESSION_COMPTE_JOURS} days'))`)
+    .run(sha256(token).toString('hex'), u.id);
+  res.cookie('compte', token, { httpOnly: true, sameSite: 'strict', secure: req.secure, path: '/', maxAge: SESSION_COMPTE_JOURS * 864e5 });
+  res.json(comptePublic(u));
+});
+
+app.get('/api/compte/moi', (req, res) => res.json(req.user ? comptePublic(req.user) : null));
+
+app.post('/api/compte/deconnexion', (req, res) => {
+  const c = lireCookie(req, 'compte');
+  if (c) db.prepare('DELETE FROM sessions_compte WHERE token_hash = ?').run(sha256(c).toString('hex'));
+  res.clearCookie('compte', { path: '/' }).json({ ok: true });
+});
+
+app.get('/api/compte/avis', (req, res) => {
+  if (!req.user) return res.status(401).json({ erreur: 'Connexion requise.' });
+  res.json(db.prepare(`SELECT ${ALL_COLS}, masque FROM avis WHERE user_id = ? ORDER BY avis.cree_le DESC LIMIT 200`).all(req.user.id));
+});
+
+// ---------- Vérifier avant d'acheter (anti-recel) ----------
+// Numéro complet obligatoire : on ne peut pas parcourir la liste des numéros, seulement vérifier le sien.
+app.get('/api/verifier', limiteur(30, 60 * 60 * 1000), (req, res) => {
+  const n = normaliserNumero(req.query.numero);
+  if (n.length < 5 || n.length > 30) return res.status(400).json({ erreur: 'Saisissez la plaque, le numéro de châssis ou l\'IMEI en entier.' });
+  res.json(db.prepare(`SELECT avis.id, type, statut, titre, ville, date_evenement, immatriculation FROM avis
+    WHERE ${VISIBLE} AND resolu = 0 AND statut IN ('vole', 'perdu') AND (immat_norm = ? OR serie_norm = ?) LIMIT 5`).all(n, n));
 });
 
 // Liste + recherche
@@ -482,8 +787,9 @@ app.get('/api/avis', (req, res) => {
 
   if (typeof q === 'string' && q.trim()) {
     const like = '%' + q.trim().slice(0, 80).replace(/[\\%_]/g, (c) => '\\' + c) + '%';
-    where.push(`(titre LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR ville LIKE ? ESCAPE '\\' OR lieu LIKE ? ESCAPE '\\')`);
-    params.push(like, like, like, like);
+    where.push(`(titre LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR ville LIKE ? ESCAPE '\\' OR lieu LIKE ? ESCAPE '\\'
+      OR immatriculation LIKE ? ESCAPE '\\')`);
+    params.push(like, like, like, like, like);
   }
 
   const page = Math.max(0, Math.min(1000, parseInt(req.query.page, 10) || 0));
@@ -495,30 +801,66 @@ app.get('/api/avis', (req, res) => {
   res.json({ avis: rows.slice(0, parPage), suivant: rows.length > parPage });
 });
 
-// Accès complet : autorité connectée, administrateur, ou famille (code de gestion).
-function accesComplet(req, id) {
-  if (req.org || egalSecret(ADMIN_TOKEN, req.get('X-Admin'))) return true;
-  const t = req.get('X-Token');
-  return !!t && tokenValide(stmt.avisPrive.get(id), t);
+// Auteur de l'avis : compte connecté, organisation qui l'a publié, ou code de gestion.
+function estProprietaire(req, row) {
+  if (!row) return false;
+  if (req.user && row.user_id === req.user.id) return true;
+  if (req.org && row.org_id === req.org.id) return true;
+  return tokenValide(row, req.get('X-Token'));
+}
+
+const estAdmin = (req) => egalSecret(ADMIN_TOKEN, req.get('X-Admin'));
+
+// Accès complet : administrateur, auteur, ou autorité (les signalements confidentiels
+// ne sont ouverts qu'à la Police, la Gendarmerie, aux hôpitaux et à la protection de l'enfance).
+function accesComplet(req, row) {
+  if (!row) return false;
+  if (estAdmin(req) || estProprietaire(req, row)) return true;
+  // Avis confidentiel ou pas encore vérifié (peut-être un faux) : autorités habilitées seulement.
+  if (req.org) return (!row.prive && row.verifie) || ORG_SENSIBLES.includes(req.org.type);
+  return false;
 }
 
 app.get('/api/avis/:id', (req, res) => {
   const id = Number(req.params.id) || 0;
-  const complet = accesComplet(req, id);
+  const priv = stmt.avisPrive.get(id);
+  const complet = accesComplet(req, priv);
   const row = complet ? stmt.avisComplet.get(id) : stmt.avisVisible.get(id);
   if (!row) return res.status(404).json({ erreur: 'Avis introuvable.' });
-  if (complet) row.nb_temoignages = db.prepare('SELECT COUNT(*) AS n FROM temoignages WHERE avis_id = ?').get(id).n;
+  if (complet) {
+    row.nb_temoignages = db.prepare('SELECT COUNT(*) AS n FROM temoignages WHERE avis_id = ?').get(id).n;
+    row.proprietaire = estProprietaire(req, priv);
+    if (req.org && !row.proprietaire && (row.prive || !row.verifie)) journal(req, 'consultation', id);
+  }
   row.suivis = db.prepare(`SELECT s.action, s.message, s.cree_le, o.nom AS org_nom, o.type AS org_type
     FROM suivis s JOIN organisations o ON o.id = s.org_id
     WHERE s.avis_id = ? AND s.action != 'masque' ORDER BY s.id`).all(row.id);
   res.json(row);
 });
 
-app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10, 60 * 60 * 1000), (req, res) => {
-  const b = req.body || {};
+const PUBLICATIONS_PAR_JOUR = Number(process.env.PUBLICATIONS_PAR_JOUR) || 10; // par compte citoyen
+const quotaPublicationsCompte = quota(PUBLICATIONS_PAR_JOUR, 24 * 60 * 60 * 1000);
+
+app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10, 60 * 60 * 1000), async (req, res) => {
+  // Personne ne publie sans identité vérifiée : compte citoyen (SMS) ou organisation partenaire.
+  if (!req.user && !req.org) {
+    return res.status(401).json({ erreur: 'Identifiez-vous avec votre numéro de téléphone pour publier.', connexion: true });
+  }
+  if (req.user && !quotaPublicationsCompte(req.user.id)) {
+    return res.status(429).json({ erreur: `${PUBLICATIONS_PAR_JOUR} avis par jour au maximum. Réessayez demain.` });
+  }
+  const b = { ...req.body };
+  const type = TYPES.includes(b.type) ? b.type : undefined;
+  if (type === 'suspect' && !ORG_SUSPECTS.includes(req.org?.type)) {
+    return res.status(403).json({ erreur: 'Seules la Police et la Gendarmerie peuvent publier un avis de recherche de suspect.' });
+  }
+  // Avis de suspect : coordonnées de l'unité de police ou de gendarmerie uniquement.
+  if (type === 'suspect') Object.assign(b, { contact_nom: req.org.nom.slice(0, 80), contact_tel: req.org.telephone, contact_public: true });
+  const numero = (v, max) => (v == null || v === '' ? null
+    : typeof v === 'string' && v.trim().length <= max && normaliserNumero(v).length >= 4 ? v.trim().toUpperCase() : undefined);
   const champs = {
-    type: TYPES.includes(b.type) ? b.type : undefined,
-    statut: STATUTS.includes(b.statut) ? b.statut : undefined,
+    type,
+    statut: STATUTS_PAR_TYPE[type]?.includes(b.statut) ? b.statut : undefined,
     titre: texte(b.titre, { min: 2, max: 120 }),
     description: texte(b.description, { min: 10, max: 3000 }),
     ville: texte(b.ville, { min: 2, max: 80 }),
@@ -533,19 +875,40 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
       : Number.isInteger(Number(b.taille_cm)) && b.taille_cm >= 30 && b.taille_cm <= 230 ? Number(b.taille_cm) : undefined,
     vetements: texte(b.vetements, { max: 500 }),
     contact_public: b.contact_public === false || b.contact_public === '0' ? 0 : 1,
+    immatriculation: type === 'vehicule' ? numero(b.immatriculation, 20) : null,
+    numero_serie: type === 'vehicule' || type === 'objet' ? numero(b.numero_serie, 40) : null,
+    reference_plainte: texte(b.reference_plainte, { max: 60 }),
+    // Lien avec la personne disparue : obligatoire pour un particulier (vérifié ensuite par les autorités).
+    lien: type === 'personne' && b.statut === 'perdu' && !req.org ? (LIENS.includes(b.lien) ? b.lien : undefined) : null,
   };
+  if (type !== 'personne') Object.assign(champs, { sexe: null, taille_cm: null, vetements: null });
 
   const invalides = Object.entries(champs).filter(([, v]) => v === undefined).map(([k]) => k);
   // Tolérance d'un jour pour les fuseaux horaires en avance sur UTC.
   const demain = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
   if (champs.date_evenement && champs.date_evenement > demain) invalides.push('date_evenement');
   if (invalides.length) return res.status(400).json({ erreur: 'Champs invalides.', champs: invalides });
+  if (!req.org && accusation(champs.titre, champs.description, champs.lieu, champs.vetements)) {
+    return res.status(400).json({
+      erreur: 'Désigner ou accuser quelqu\'un (voleur, agresseur…) est réservé à la Police et à la Gendarmerie. '
+        + 'Décrivez seulement la personne, l\'animal ou l\'objet recherché. Pour porter plainte : appelez le 17.',
+      champs: ['description'],
+    });
+  }
 
   let photo = null;
   if (b.photo) {
     const grande = decoderJpeg(b.photo, MAX_PHOTO_BYTES);
     const mini = b.miniature ? decoderJpeg(b.miniature, MAX_THUMB_BYTES) : grande;
     if (!grande || !mini) return res.status(400).json({ erreur: 'Photo invalide (JPEG, 3 Mo max).', champs: ['photo'] });
+    // Objet, animal, véhicule : pas de visage. Empêche de publier la photo d'une personne « suspecte ».
+    if (!req.org && type !== 'personne') {
+      let visages = [];
+      try { visages = await vision.detecterVisages(grande); } catch (err) { console.error('visages', err.message); }
+      if (visages.some((v) => v.score >= 0.85 && v.largeur >= 0.08)) {
+        return res.status(400).json({ erreur: 'La photo montre le visage d\'une personne. Publiez une photo de l\'objet, de l\'animal ou du véhicule seul.', champs: ['photo'] });
+      }
+    }
     photo = crypto.randomBytes(16).toString('hex');
     const [f1, f2] = fichiersPhoto(photo);
     fs.writeFileSync(f1, grande);
@@ -556,36 +919,69 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
   try {
     const { lastInsertRowid } = db
       .prepare(`INSERT INTO avis (type, statut, titre, description, age, ville, lieu, date_evenement, photo, contact_nom, contact_tel,
-                  lat, lng, token_hash, org_id, protege, sexe, taille_cm, vetements, contact_public)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+                  lat, lng, token_hash, org_id, protege, sexe, taille_cm, vetements, contact_public, user_id, immatriculation,
+                  numero_serie, immat_norm, serie_norm, reference_plainte, lien, verifie)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(champs.type, champs.statut, champs.titre, champs.description, champs.age, champs.ville, champs.lieu,
         champs.date_evenement, photo, champs.contact_nom, champs.contact_tel, champs.position.lat, champs.position.lng,
         sha256(token).toString('hex'), req.org?.id ?? null, req.org ? 1 : 0,
-        champs.sexe, champs.taille_cm, champs.vetements, champs.contact_public);
+        champs.sexe, champs.taille_cm, champs.vetements, champs.contact_public, req.org ? null : req.user.id,
+        champs.immatriculation, champs.numero_serie, normaliserNumero(champs.immatriculation) || null,
+        normaliserNumero(champs.numero_serie) || null, champs.reference_plainte, champs.lien,
+        // Disparition signalée par un particulier : publiée seulement après vérification par une autorité
+        // (empêche les faux avis destinés à récupérer un enfant ou à retrouver une personne en fuite).
+        type === 'personne' && champs.statut === 'perdu' && !req.org ? 0 : 1);
     const avis = stmt.avisComplet.get(Number(lastInsertRowid));
-    // Le quota ne compte que les publications qui alertent réellement quelqu'un.
-    let liste = destinataires(avis);
-    if (liste.length && !req.org && !quotaDiffusion(req.ip)) liste = [];
-    res.status(201).json({ id: avis.id, token, alertes: liste.length, prive: !!avis.prive });
-    // Envoi et analyse en arrière-plan : la publication ne dépend ni des services push ni de la vision.
-    if (liste.length) diffuser(avis, liste).catch((err) => console.error('diffusion', err));
+    const alertes = lancerDiffusion(avis, req);
+    if (!avis.verifie) {
+      alerterAutorites(avis, { title: '🔎 Disparition à vérifier', body: `${avis.ville} : un avis attend votre vérification avant publication.` },
+        'high', ORG_VERIFICATEURS);
+    }
+    res.status(201).json({ id: avis.id, token, alertes, prive: !!avis.prive, en_attente: !avis.verifie });
+    // Analyse en arrière-plan : la publication ne dépend pas de la vision.
     if (photo && TYPES_VISUELS.includes(avis.type)) indexerPhoto(avis).catch((err) => console.error('vision', err.message));
+    if (photo && avis.type === 'personne') indexerVisage(avis).catch((err) => console.error('visage', err.message));
   } catch (err) {
     supprimerPhoto(photo);
     throw err;
   }
 });
 
+// Seul l'auteur déclare l'avis résolu : tant qu'il ne l'a pas fait, la recherche continue.
 app.post('/api/avis/:id/resolu', limiteur(30, 60 * 1000), (req, res) => {
   const row = stmt.avisPrive.get(Number(req.params.id) || 0);
-  if (!tokenValide(row, req.get('X-Token'))) return res.status(403).json({ erreur: 'Code de gestion invalide.' });
-  db.prepare('UPDATE avis SET resolu = ? WHERE id = ?').run(req.body?.resolu === false ? 0 : 1, row.id);
+  if (!estProprietaire(req, row)) return res.status(403).json({ erreur: 'Seul l\'auteur de l\'avis peut le modifier.' });
+  const resolu = req.body?.resolu === false ? 0 : 1;
+  db.prepare('UPDATE avis SET resolu = ?, a_confirmer = 0 WHERE id = ?').run(resolu, row.id);
+  if (resolu) effacerVisage(row.id);
+  res.json({ ok: true });
+});
+
+// Réponse de la famille quand une autorité pense avoir retrouvé la personne.
+app.post('/api/avis/:id/confirmation', limiteur(30, 60 * 1000), (req, res) => {
+  const row = stmt.avisPrive.get(Number(req.params.id) || 0);
+  if (!estProprietaire(req, row)) return res.status(403).json({ erreur: 'Seul l\'auteur de l\'avis peut confirmer.' });
+  if (req.body?.retrouve === true) {
+    db.prepare('UPDATE avis SET resolu = 1, a_confirmer = 0 WHERE id = ?').run(row.id);
+    effacerVisage(row.id);
+  } else {
+    // Ce n'est pas la bonne personne : la recherche continue, le signalement « trouvé » est rouvert.
+    db.prepare('UPDATE avis SET a_confirmer = 0 WHERE id = ?').run(row.id);
+    const r = db.prepare('SELECT id, trouve_id FROM rapprochements WHERE perdu_id = ? ORDER BY id DESC LIMIT 1').get(row.id);
+    if (r) {
+      db.prepare('UPDATE avis SET resolu = 0 WHERE id = ?').run(r.trouve_id);
+      db.prepare('DELETE FROM rapprochements WHERE id = ?').run(r.id);
+    }
+    alerterAutorites({ id: row.id, ...stmt.avisComplet.get(row.id) },
+      { title: '↩️ Rapprochement refusé par la famille', body: 'La recherche continue. Ouvrez votre tableau de bord.' }, 'normal', ORG_SENSIBLES);
+  }
+  journal(req, req.body?.retrouve === true ? 'confirmation_famille' : 'refus_famille', row.id);
   res.json({ ok: true });
 });
 
 app.delete('/api/avis/:id', limiteur(30, 60 * 1000), (req, res) => {
   const row = stmt.avisPrive.get(Number(req.params.id) || 0);
-  if (!tokenValide(row, req.get('X-Token'))) return res.status(403).json({ erreur: 'Code de gestion invalide.' });
+  if (!estProprietaire(req, row)) return res.status(403).json({ erreur: 'Seul l\'auteur de l\'avis peut le supprimer.' });
   stmt.supprimer.run(row.id);
   supprimerPhoto(row.photo);
   res.json({ ok: true });
@@ -607,14 +1003,16 @@ app.post('/api/avis/:id/temoignages', limiteur(10, 60 * 60 * 1000), (req, res) =
 
 app.get('/api/avis/:id/temoignages', (req, res) => {
   const id = Number(req.params.id) || 0;
-  if (!accesComplet(req, id)) return res.status(403).json({ erreur: 'Accès réservé à la famille et aux autorités.' });
+  const row = stmt.avisPrive.get(id);
+  if (!accesComplet(req, row)) return res.status(403).json({ erreur: 'Accès réservé à la famille et aux autorités.' });
+  if (req.org && !estProprietaire(req, row)) journal(req, 'temoignages', id);
   res.json(db.prepare('SELECT id, message, contact, cree_le FROM temoignages WHERE avis_id = ? ORDER BY id DESC').all(id));
 });
 
 // La famille (code de gestion) reçoit les nouvelles de son avis par notification.
 app.post('/api/avis/:id/suivre', limiteur(20, 60 * 60 * 1000), (req, res) => {
   const row = stmt.avisPrive.get(Number(req.params.id) || 0);
-  if (!tokenValide(row, req.get('X-Token'))) return res.status(403).json({ erreur: 'Code de gestion invalide.' });
+  if (!estProprietaire(req, row)) return res.status(403).json({ erreur: 'Seul l\'auteur de l\'avis peut suivre ses nouvelles.' });
   const sub = req.body?.abonnement;
   const cleOk = (k, max) => typeof k === 'string' && /^[A-Za-z0-9_-]+={0,2}$/.test(k) && k.length <= max;
   if (!sub || !endpointValide(sub.endpoint) || !cleOk(sub.keys?.p256dh, 200) || !cleOk(sub.keys?.auth, 100)) {
@@ -641,7 +1039,7 @@ app.post('/api/recherche-photo', limiteur(30, 60 * 60 * 1000), async (req, res) 
 
 app.post('/api/avis/:id/signaler', limiteur(20, 60 * 60 * 1000), (req, res) => {
   const id = Number(req.params.id) || 0;
-  if (!stmt.avisPrive.get(id)) return res.status(404).json({ erreur: 'Avis introuvable.' });
+  if (!stmt.avisVisible.get(id)) return res.status(404).json({ erreur: 'Avis introuvable.' });
   const { changes } = db.prepare('INSERT OR IGNORE INTO signalements (avis_id, ip_hash) VALUES (?, ?)').run(id, sha256(req.ip).toString('hex'));
   if (changes) db.prepare('UPDATE avis SET signalements = signalements + 1 WHERE id = ?').run(id);
   res.json({ ok: true });
@@ -655,7 +1053,7 @@ const endpointValide = (e) => typeof e === 'string' && e.length <= 1000 && hoteP
 app.post('/api/alertes', limiteur(20, 60 * 60 * 1000), (req, res) => {
   const { abonnement: sub, lat, lng, rayon, types, zone } = req.body || {};
   const pos = position(lat, lng);
-  const typesOk = Array.isArray(types) ? [...new Set(types)].filter((t) => TYPES.includes(t)) : [];
+  const typesOk = Array.isArray(types) ? [...new Set(types)].filter((t) => TYPES_ALERTES.includes(t)) : [];
   const zoneOk = texte(zone, { min: 2, max: 80 });
   const cleOk = (k, max) => typeof k === 'string' && /^[A-Za-z0-9_-]+={0,2}$/.test(k) && k.length <= max;
   if (!sub || !endpointValide(sub.endpoint) || !cleOk(sub.keys?.p256dh, 200) || !cleOk(sub.keys?.auth, 100)) {
@@ -698,26 +1096,36 @@ admin.get('/signales', (req, res) => {
     ORDER BY masque DESC, signalements DESC, avis.cree_le DESC LIMIT 100`).all());
 });
 
-// Avis récents pas encore vérifiés (ni par l'admin, ni par une autorité).
+// Avis récents pas encore vérifiés (ni par l'admin, ni par une autorité) : disparitions en attente d'abord.
 admin.get('/nouveaux', (req, res) => {
   res.json(db.prepare(`SELECT ${ALL_COLS}, signalements, masque FROM avis
-    WHERE protege = 0 AND masque = 0 AND resolu = 0 ORDER BY avis.cree_le DESC LIMIT 50`).all());
+    WHERE protege = 0 AND masque = 0 AND resolu = 0 ORDER BY verifie ASC, avis.cree_le DESC LIMIT 50`).all());
 });
 
+// Clôture exceptionnelle (fausse annonce, décès, abandon) : la famille confirme normalement elle-même.
 admin.post('/avis/:id/cloturer', (req, res) => {
-  const { changes } = db.prepare('UPDATE avis SET resolu = 1 WHERE id = ?').run(Number(req.params.id) || 0);
-  changes ? res.json({ ok: true }) : res.status(404).json({ erreur: 'Avis introuvable.' });
+  const id = Number(req.params.id) || 0;
+  const { changes } = db.prepare('UPDATE avis SET resolu = 1, a_confirmer = 0 WHERE id = ?').run(id);
+  if (!changes) return res.status(404).json({ erreur: 'Avis introuvable.' });
+  effacerVisage(id);
+  journal(req, 'cloture', id);
+  res.json({ ok: true });
 });
 
 admin.get('/rapprochements', (req, res) => res.json(aRapprocher(null)));
 admin.post('/rapprochements', (req, res) => {
-  const ok = confirmerRapprochement(Number(req.body?.perdu_id) || 0, Number(req.body?.trouve_id) || 0, null);
-  ok ? res.status(201).json({ ok: true }) : res.status(400).json({ erreur: 'Rapprochement impossible.' });
+  const erreur = confirmerRapprochement(req, Number(req.body?.perdu_id) || 0, Number(req.body?.trouve_id) || 0);
+  erreur ? res.status(400).json({ erreur }) : res.status(201).json({ ok: true });
 });
 
+// Vérifier : publie un avis en attente (et envoie alors les alertes de zone) et le protège des faux signalements.
 admin.post('/avis/:id/valider', (req, res) => {
-  const { changes } = db.prepare('UPDATE avis SET protege = 1, masque = 0 WHERE id = ?').run(Number(req.params.id) || 0);
-  changes ? res.json({ ok: true }) : res.status(404).json({ erreur: 'Avis introuvable.' });
+  const id = Number(req.params.id) || 0;
+  const avant = stmt.avisPrive.get(id);
+  if (!avant) return res.status(404).json({ erreur: 'Avis introuvable.' });
+  db.prepare('UPDATE avis SET protege = 1, masque = 0, verifie = 1 WHERE id = ?').run(id);
+  journal(req, 'verification', id);
+  res.json({ ok: true, alertes: avant.verifie ? 0 : lancerDiffusion(stmt.avisComplet.get(id), null) });
 });
 
 admin.delete('/avis/:id', (req, res) => {
@@ -725,7 +1133,23 @@ admin.delete('/avis/:id', (req, res) => {
   if (!row) return res.status(404).json({ erreur: 'Avis introuvable.' });
   stmt.supprimer.run(row.id);
   supprimerPhoto(row.photo);
+  journal(req, 'suppression', row.id, row.titre);
   res.json({ ok: true });
+});
+
+// Fausse annonce : le compte est suspendu (plus de connexion ni de publication).
+admin.post('/utilisateurs/:id', (req, res) => {
+  const id = Number(req.params.id) || 0;
+  if (typeof req.body?.bloque !== 'boolean') return res.status(400).json({ erreur: 'Requête invalide.' });
+  const { changes } = db.prepare('UPDATE utilisateurs SET bloque = ? WHERE id = ?').run(req.body.bloque ? 1 : 0, id);
+  if (!changes) return res.status(404).json({ erreur: 'Compte introuvable.' });
+  if (req.body.bloque) db.prepare('DELETE FROM sessions_compte WHERE user_id = ?').run(id);
+  journal(req, req.body.bloque ? 'blocage_compte' : 'deblocage_compte', null, `compte:${id}`);
+  res.json({ ok: true });
+});
+
+admin.get('/journal', (req, res) => {
+  res.json(db.prepare('SELECT * FROM journal ORDER BY id DESC LIMIT 300').all());
 });
 
 // ---------- Organisations : gestion par l'admin ----------
@@ -827,25 +1251,28 @@ pro.post('/deconnexion', (req, res) => {
   res.clearCookie('session', { path: '/' }).json({ ok: true });
 });
 
-// Avis de la zone de compétence : disparitions de personnes en premier, puis les plus récents.
+// Avis de la zone de compétence : avis à vérifier, puis disparitions, puis les plus récents.
+// Les signalements confidentiels ne sont montrés qu'aux organisations habilitées.
 function avisDeZone(org, { resolu, type }) {
   const where = ['resolu = ?'];
   const params = [resolu === '1' ? 1 : 0];
+  if (!ORG_SENSIBLES.includes(org.type)) where.push(`NOT ${PRIVE}`, 'verifie = 1');
   if (TYPES.includes(type)) { where.push('type = ?'); params.push(type); }
   if (org.rayon_km) { where.push('lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?'); params.push(...boite(org, org.rayon_km)); }
   const rows = db.prepare(`SELECT ${ALL_COLS}, signalements, masque,
       (SELECT COUNT(*) FROM suivis s WHERE s.avis_id = avis.id) AS nb_suivis,
       (SELECT COUNT(*) FROM temoignages t WHERE t.avis_id = avis.id) AS nb_temoignages
     FROM avis WHERE ${where.join(' AND ')}
-    ORDER BY (type = 'personne' AND statut = 'perdu') DESC, avis.cree_le DESC LIMIT 500`).all(...params);
+    ORDER BY verifie ASC, a_confirmer DESC, (type = 'personne' AND statut = 'perdu') DESC, avis.cree_le DESC LIMIT 500`).all(...params);
   return org.rayon_km ? rows.filter((a) => distanceKm(org, a) <= org.rayon_km) : rows;
 }
 
 pro.get('/avis', (req, res) => res.json(avisDeZone(req.org, req.query)));
 
 pro.get('/avis.csv', (req, res) => {
-  const cols = ['id', 'cree_le', 'type', 'statut', 'titre', 'age', 'sexe', 'taille_cm', 'vetements', 'ville', 'lieu', 'date_evenement',
-    'contact_nom', 'contact_tel', 'description', 'suivi', 'nb_temoignages', 'lat', 'lng'];
+  const cols = ['id', 'cree_le', 'type', 'statut', 'verifie', 'titre', 'age', 'sexe', 'taille_cm', 'vetements', 'ville', 'lieu',
+    'date_evenement', 'immatriculation', 'numero_serie', 'reference_plainte', 'lien', 'contact_nom', 'contact_tel',
+    'compte_nom', 'compte_tel', 'description', 'suivi', 'nb_temoignages', 'lat', 'lng'];
   // Neutralise les formules (=, +, -, @) qu'un tableur exécuterait.
   const cell = (v) => {
     let t = v == null ? '' : String(v);
@@ -865,20 +1292,71 @@ pro.post('/avis/:id/suivi', (req, res) => {
   const message = texte(req.body?.message, { max: 500 });
   if (!action || message === undefined) return res.status(400).json({ erreur: 'Action invalide.' });
   if ((action === 'info' || action === 'masque') && !message) return res.status(400).json({ erreur: 'Ajoutez un message.' });
+  if (a.prive && !ORG_SENSIBLES.includes(req.org.type)) return res.status(403).json({ erreur: 'Signalement confidentiel.' });
+  // Une disparition en attente n'est publiée que par la Police, la Gendarmerie ou la protection de l'enfance.
+  if (!a.verifie && !ORG_SENSIBLES.includes(req.org.type)) return res.status(403).json({ erreur: 'Avis en attente de vérification.' });
+  if (!a.verifie && (action === 'verifie' || action === 'retrouve') && !ORG_VERIFICATEURS.includes(req.org.type)) {
+    return res.status(403).json({ erreur: 'Cet avis doit d\'abord être vérifié par la Police, la Gendarmerie ou la protection de l\'enfance.' });
+  }
+  // Jamais de « retrouvé » sur un avis non vérifié : le déclarant est peut-être celui qui cherche l'enfant pour lui nuire.
+  if (!a.verifie && action === 'retrouve') return res.status(409).json({ erreur: 'Vérifiez d\'abord l\'identité du déclarant.' });
   db.prepare('INSERT INTO suivis (avis_id, org_id, action, message) VALUES (?, ?, ?, ?)').run(a.id, req.org.id, action, message);
-  if (action === 'retrouve') db.prepare('UPDATE avis SET resolu = 1, protege = 1 WHERE id = ?').run(a.id);
-  else if (action === 'masque') db.prepare('UPDATE avis SET masque = 1 WHERE id = ?').run(a.id);
-  // Un avis suivi par une autorité ne peut plus être masqué par de faux signalements.
-  else db.prepare('UPDATE avis SET protege = 1 WHERE id = ?').run(a.id);
-  const libelles = { pris_en_charge: '🛡️ Pris en charge', verifie: '✅ Avis vérifié', info: 'ℹ️ Information', retrouve: '🎉 Retrouvé' };
+  let alertes = 0;
+  if (action === 'masque') db.prepare('UPDATE avis SET masque = 1 WHERE id = ?').run(a.id);
+  else if (a.verifie || action === 'verifie') {
+    // Avis suivi par une autorité : protégé contre les faux signalements. Seule l'action « vérifié » publie un avis en attente.
+    db.prepare('UPDATE avis SET protege = 1, verifie = 1 WHERE id = ?').run(a.id);
+    if (!a.verifie) alertes = lancerDiffusion(stmt.avisComplet.get(a.id), req);
+  }
+  if (action === 'retrouve') {
+    // Son propre avis : clos. Celui d'une famille : elle doit confirmer, sinon la recherche continue.
+    if (a.org_id === req.org.id) { db.prepare('UPDATE avis SET resolu = 1 WHERE id = ?').run(a.id); effacerVisage(a.id); }
+    else db.prepare('UPDATE avis SET a_confirmer = 1 WHERE id = ?').run(a.id);
+  }
+  if (action === 'masque' || action === 'verifie' || action === 'retrouve' || a.prive) journal(req, `suivi_${action}`, a.id, message);
+  const libelles = {
+    pris_en_charge: '🛡️ Pris en charge', verifie: '✅ Avis vérifié et publié', info: 'ℹ️ Information',
+    retrouve: '🎉 Retrouvé(e) ? Confirmez sur le site',
+  };
   if (libelles[action]) notifierFamille(a.id, { title: `${libelles[action]} — ${req.org.nom}`, body: message || 'Ouvrez votre avis pour les détails.' });
-  res.status(201).json({ ok: true });
+  res.status(201).json({ ok: true, alertes });
 });
 
-pro.get('/rapprochements', (req, res) => res.json(aRapprocher(req.org)));
-pro.post('/rapprochements', (req, res) => {
-  const ok = confirmerRapprochement(Number(req.body?.perdu_id) || 0, Number(req.body?.trouve_id) || 0, req.org);
-  ok ? res.status(201).json({ ok: true }) : res.status(400).json({ erreur: 'Rapprochement impossible.' });
+// Données sensibles (signalements confidentiels, visages) : organisations habilitées seulement.
+const sensible = (req, res, next) => (ORG_SENSIBLES.includes(req.org.type) ? next()
+  : res.status(403).json({ erreur: 'Réservé à la Police, la Gendarmerie, aux hôpitaux et à la protection de l\'enfance.' }));
+
+pro.get('/rapprochements', sensible, (req, res) => res.json(aRapprocher(req.org)));
+pro.post('/rapprochements', sensible, (req, res) => {
+  const erreur = confirmerRapprochement(req, Number(req.body?.perdu_id) || 0, Number(req.body?.trouve_id) || 0);
+  erreur ? res.status(400).json({ erreur }) : res.status(201).json({ ok: true });
+});
+
+// Recherche par visage : autorités habilitées, quota quotidien, chaque recherche est journalisée.
+// La photo n'est jamais enregistrée.
+const quotaVisagesOrg = quota(100, 24 * 60 * 60 * 1000);
+pro.post('/recherche-visage', sensible, async (req, res) => {
+  if (!quotaVisagesOrg(req.org.id)) return res.status(429).json({ erreur: 'Quota de recherches atteint pour aujourd\'hui.' });
+  const img = decoderJpeg(req.body?.photo, MAX_PHOTO_BYTES);
+  if (!img) return res.status(400).json({ erreur: 'Photo invalide (JPEG, 3 Mo max).' });
+  const statut = req.body?.statut === 'trouve' ? 'trouve' : 'perdu';
+  let r;
+  try { r = await vision.visage(img); } catch { return res.status(400).json({ erreur: 'Photo illisible.' }); }
+  const resultats = r.descripteur ? visagesProches(r.descripteur, { statut }) : [];
+  journal(req, 'recherche_visage', null, `${statut} · ${r.nb} visage(s) · ${resultats.length} résultat(s)`);
+  res.json({ visages: r.nb, resultats });
+});
+
+// Notifications de l'organisation : avis à vérifier, correspondances de visage, refus des familles.
+pro.post('/notifications', (req, res) => {
+  const sub = req.body?.abonnement;
+  const cleOk = (k, max) => typeof k === 'string' && /^[A-Za-z0-9_-]+={0,2}$/.test(k) && k.length <= max;
+  if (!sub || !endpointValide(sub.endpoint) || !cleOk(sub.keys?.p256dh, 200) || !cleOk(sub.keys?.auth, 100)) {
+    return res.status(400).json({ erreur: 'Navigateur non compatible avec les notifications.' });
+  }
+  db.prepare('INSERT OR REPLACE INTO abonnements_org (org_id, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)')
+    .run(req.org.id, sub.endpoint, sub.keys.p256dh, sub.keys.auth);
+  res.status(201).json({ ok: true });
 });
 
 app.use('/api/pro', pro);
@@ -893,7 +1371,8 @@ app.get('/avis/:id', (req, res) => {
   let html = INDEX_HTML;
   if (a) {
     const base = `${req.protocol}://${req.get('host')}`;
-    const statut = a.resolu ? 'RETROUVÉ' : a.statut === 'trouve' ? 'TROUVÉ' : a.type === 'personne' ? 'DISPARITION' : 'PERDU';
+    const statut = a.resolu ? 'RETROUVÉ' : a.type === 'suspect' ? 'RECHERCHÉ PAR LA POLICE'
+      : a.statut === 'trouve' ? 'TROUVÉ' : a.statut === 'vole' ? 'VOLÉ' : a.type === 'personne' ? 'DISPARITION' : 'PERDU';
     const meta = [
       ['og:type', 'article'],
       ['og:title', `${statut} — ${a.titre} (${a.ville})`],
@@ -921,6 +1400,7 @@ app.use((err, req, res, _next) => {
 
 const server = app.listen(PORT, () => {
   console.log(`Avis de recherche → http://localhost:${PORT}`);
+  if (!sms.configure()) console.warn('⚠️ SMS_PROVIDER non configuré : aucun compte citoyen ne peut être créé.');
   // Charge le modèle de vision dès le démarrage : la première recherche par photo reste rapide.
   vision.prechauffer().catch((err) => console.error('vision indisponible :', err.message));
 });

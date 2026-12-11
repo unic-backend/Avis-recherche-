@@ -54,7 +54,14 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 | `VAPID_SUBJECT` | `mailto:alertes@example.org` | Contact exigé par les services push : **mettre votre e-mail** |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | générées dans `DATA_DIR/vapid.json` | Clés des notifications (ne jamais les changer après lancement) |
 | `PUBLICATIONS_PAR_HEURE` | `10` | Publications max par heure et par IP |
+| `PUBLICATIONS_PAR_JOUR` | `10` | Publications max par jour et par compte citoyen |
 | `TRUST_PROXY` | —        | Mettre `1` derrière un proxy (Render, Railway, Nginx…) |
+| `SECRET` | généré dans `DATA_DIR/secret.key` | Clé de hachage des codes SMS (ne pas perdre) |
+| `SMS_PROVIDER` | — (aucun compte possible) | `orange`, `twilio` ou `console` (affiche le code dans les journaux : **test uniquement**) |
+| `ORANGE_AUTH` / `ORANGE_SENDER` | — | API SMS Orange : en-tête `Basic …` de l'appli et numéro expéditeur (`+221…`) |
+| `TWILIO_SID` / `TWILIO_TOKEN` / `TWILIO_FROM` | — | Alternative Twilio |
+| `SMS_INDICATIFS` | `+221` | Indicatifs acceptés, séparés par des virgules (anti-fraude SMS) |
+| `SMS_MAX_JOUR` | `3000` | Plafond global de SMS par jour (protège la facture) |
 
 ## Production
 
@@ -75,3 +82,33 @@ exécuté en WebAssembly (`@tensorflow/tfjs-backend-wasm`) : aucun service exter
 Environ 0,1 à 0,3 s par photo. Seuils dans `server.js` : `SEUIL_RESSEMBLANCE` (affichage), `SEUIL_ALERTE_OBJET` (notification).
 Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies photos.
 
+
+## Identité, vérification et sécurité des personnes
+
+- **Tout est gratuit, mais rien n'est anonyme** : publier exige un compte vérifié par SMS (prénom + nom).
+  Au Sénégal, chaque SIM est enregistrée à une pièce d'identité. Codes : 6 chiffres, 10 min, 5 essais,
+  3 codes / 15 min et 10 / jour par numéro. L'admin peut bloquer un compte (faux avis).
+- **Disparition déclarée par un citoyen = en attente** : invisible, aucune alerte, tant que la Police, la
+  Gendarmerie ou la protection de l'enfance n'a pas vérifié l'identité du déclarant et son lien avec la
+  personne (bouton « ✅ Vérifié : publier »). « Pris en charge » ne publie pas. Aucun « retrouvé » ni
+  rapprochement n'est possible sur un avis non vérifié (un faux parent pourrait localiser l'enfant).
+- **Retrouvé** : seul l'auteur confirme sur le site. Sans sa confirmation, la recherche continue.
+- **Accusations interdites** aux citoyens (« ce voleur », « il m'a agressé »…). Les avis « Recherché »
+  (suspects) sont réservés à la Police et à la Gendarmerie, sans alerte push (risque de lynchage).
+- **Vols** : objets, animaux, motos et voitures. Plaque, châssis, IMEI : `/#/verifier` (numéro entier
+  obligatoire ; le n° de série est masqué au public).
+- **Journal** : accès aux données confidentielles, vérifications, recherches par visage, blocages (`/#/admin`).
+
+## Reconnaissance faciale
+
+`@vladmandic/face-api` (MIT, modèles inclus dans `node_modules`), exécuté sur le serveur : aucun service externe.
+- **Aucune recherche publique** : la personne qui trouve quelqu'un le signale ; seules la Police, la Gendarmerie,
+  les hôpitaux et la protection de l'enfance comparent les visages. Le déclarant ne voit jamais les résultats.
+- Seule l'empreinte (128 nombres) est stockée, jamais une image de visage ; elle est effacée à la clôture.
+- Une photo n'est indexée que si elle montre **un seul** visage net. 100 recherches / jour / organisation, journalisées.
+- Seuils : `SEUIL_VISAGE` 0,6 (affichage), `SEUIL_VISAGE_FORT` 0,45 (alerte aux autorités, sans nom).
+- **Une ressemblance n'est jamais une identification** : l'interface l'écrit à chaque résultat.
+- Limites connues : seuils réglés sur des photos de test (adultes, peu de diversité). Les modèles publics sont
+  moins précis sur les enfants et certaines carnations : **à évaluer sur de vraies photos avant lancement**.
+- **Cadre légal** : données biométriques et de mineurs → déclaration / autorisation préalable probable auprès
+  de la CDP (loi n° 2008-12). À faire valider par un juriste avant la mise en production.

@@ -34,7 +34,13 @@ async function api(url, options = {}) {
   return data;
 }
 
-const TYPES = { personne: 'Personne', animal: 'Animal', objet: 'Objet' };
+const TYPES = { personne: 'Personne', animal: 'Animal', objet: 'Objet', vehicule: 'Véhicule', suspect: 'Recherché par la police' };
+const ICONES = { personne: '👤', animal: '🐾', objet: '📦', vehicule: '🚗', suspect: '🚔' };
+const LIENS = { parent: 'Parent (père, mère, tuteur)', fratrie: 'Frère ou sœur', conjoint: 'Époux ou épouse', famille: 'Autre membre de la famille', proche: 'Ami(e) ou voisin(e)', autre: 'Autre' };
+// Organisations : publication d'avis de suspect, vérification des disparitions, données sensibles.
+const ORG_SUSPECTS = ['police', 'gendarmerie'];
+const ORG_VERIFICATEURS = ['police', 'gendarmerie', 'enfance'];
+const ORG_SENSIBLES = ['police', 'gendarmerie', 'hopital', 'enfance'];
 const ORGS = {
   police: ['👮', 'Police nationale'],
   gendarmerie: ['🛡️', 'Gendarmerie nationale'],
@@ -53,9 +59,12 @@ const SUIVIS = {
 const URGENCES = [['17', 'Police secours', '👮'], ['18', 'Sapeurs-pompiers', '🚒'], ['1515', 'SAMU', '🚑'], ['116', 'Enfance en danger', '🧒']];
 const marqueOfficielle = (a) => (a.org_nom ? '✓ Avis officiel' : a.suivi && a.suivi !== 'masque' ? `${SUIVIS[a.suivi][0]} ${SUIVIS[a.suivi][1]}` : null);
 const statutLabel = (a) =>
-  a.resolu ? (a.statut === 'perdu' ? 'Retrouvé' : 'Rendu') :
-  a.statut === 'trouve' ? 'Trouvé' : a.type === 'personne' ? 'Disparu(e)' : 'Perdu';
+  a.resolu ? (a.type === 'suspect' ? 'Clos' : a.statut === 'trouve' ? 'Rendu' : 'Retrouvé') :
+  a.statut === 'trouve' ? 'Trouvé' : a.statut === 'vole' ? 'Volé' : a.statut === 'recherche' ? 'Recherché' :
+  a.type === 'personne' ? 'Disparu(e)' : 'Perdu';
 const statutClass = (a) => (a.resolu ? 'ok' : a.statut === 'trouve' ? 'info' : 'alert');
+const DATES = { perdu: 'Depuis le', trouve: 'Trouvé le', vole: 'Volé le', recherche: 'Faits du' };
+const BANNIERES = { perdu: 'AVIS DE RECHERCHE', trouve: 'TROUVÉ', vole: 'VOLÉ', recherche: 'RECHERCHÉ PAR LA POLICE' };
 
 const dateFr = (d) =>
   new Date(d.length === 10 ? d + 'T00:00:00' : d.replace(' ', 'T') + 'Z')
@@ -86,7 +95,7 @@ const descPersonne = (a) => [SEXES[a.sexe], a.age != null && `${a.age} ans`, a.t
 function photoEl(a, cls, mini = false) {
   return a.photo
     ? h('img', { class: cls, src: `/uploads/${a.photo}${mini ? '_m' : ''}.jpg`, alt: `Photo : ${a.titre}`, loading: mini ? 'lazy' : 'eager', decoding: 'async' })
-    : h('div', { class: `${cls} placeholder`, 'aria-hidden': 'true' }, a.type === 'personne' ? '👤' : a.type === 'animal' ? '🐾' : '📦');
+    : h('div', { class: `${cls} placeholder`, 'aria-hidden': 'true' }, ICONES[a.type] || '📦');
 }
 
 function badge(a) {
@@ -257,11 +266,13 @@ function vueListe() {
         h('h1', {}, 'Retrouvons-les ensemble'),
         h('p', { class: 'lead' }, 'Personnes disparues, animaux et objets perdus ou trouvés. Publiez un avis gratuitement et partagez-le en un clic.'),
         recherche,
-        h('a', { class: 'hero-link', href: '#/photo' }, '📷 Rechercher un objet ou un animal par photo'))),
+        h('div', { class: 'hero-links' },
+          h('a', { class: 'hero-link', href: '#/photo' }, '📷 Rechercher par photo'),
+          h('a', { class: 'hero-link', href: '#/verifier' }, '🔎 Vérifier avant d\'acheter')))),
     h('div', { class: 'container' },
       h('div', { class: 'filters' },
-        chips('type', [['', 'Tout'], ['personne', 'Personnes'], ['animal', 'Animaux'], ['objet', 'Objets']], 'Catégorie'),
-        chips('statut', [['', 'Perdus et trouvés'], ['perdu', 'Recherchés'], ['trouve', 'Trouvés']], 'Statut'),
+        chips('type', [['', 'Tout'], ['personne', 'Personnes'], ['animal', 'Animaux'], ['objet', 'Objets'], ['vehicule', 'Véhicules'], ['suspect', '🚔 Police']], 'Catégorie'),
+        chips('statut', [['', 'Toutes situations'], ['perdu', 'Perdus'], ['trouve', 'Trouvés'], ['vole', 'Volés']], 'Statut'),
         presDeMoi,
         h('label', { class: 'toggle' },
           h('input', { type: 'checkbox', checked: filtres.resolu === '1', onchange: (e) => { filtres.resolu = e.target.checked ? '1' : '0'; charger(); } }),
@@ -280,8 +291,11 @@ function carte(a) {
     h('div', { class: 'card-body' },
       h('span', { class: 'kicker' }, TYPES[a.type]),
       a.prive ? h('span', { class: 'official prive' }, '🔒 Confidentiel') : marqueOfficielle(a) && h('span', { class: 'official' }, marqueOfficielle(a)),
+      a.verifie === 0 && h('span', { class: 'official attente' }, '⏳ En attente de vérification'),
+      a.a_confirmer === 1 && h('span', { class: 'official confirmer' }, '🎉 Retrouvé(e) ? À confirmer'),
       h('h2', { class: 'card-title' }, a.titre),
       h('p', { class: 'meta' }, `📍 ${a.ville}${a.lieu ? ' · ' + a.lieu : ''}`),
+      a.immatriculation && h('p', { class: 'meta' }, `🔢 ${a.immatriculation}`),
       h('p', { class: 'meta' }, `📅 ${dateFr(a.date_evenement)}`)));
 }
 
@@ -317,7 +331,7 @@ async function vueDetail(id) {
 
   async function basculerResolu() {
     try {
-      await api(`/api/avis/${a.id}/resolu`, { method: 'POST', headers: { 'X-Token': token }, body: JSON.stringify({ resolu: !a.resolu }) });
+      await api(`/api/avis/${a.id}/resolu`, { method: 'POST', headers: enTetesAcces(a.id), body: JSON.stringify({ resolu: !a.resolu }) });
       toast(a.resolu ? 'Avis réactivé.' : 'Bonne nouvelle ! Avis marqué comme résolu.', 'success');
       vueDetail(a.id);
     } catch (e) { toast(e.message, 'error'); }
@@ -326,13 +340,24 @@ async function vueDetail(id) {
   async function supprimer() {
     if (!confirm('Supprimer définitivement cet avis ?')) return;
     try {
-      await api(`/api/avis/${a.id}`, { method: 'DELETE', headers: { 'X-Token': token } });
+      await api(`/api/avis/${a.id}`, { method: 'DELETE', headers: enTetesAcces(a.id) });
       mesAvis.del(a.id);
       toast('Avis supprimé.');
       location.hash = '#/';
     } catch (e) { toast(e.message, 'error'); }
   }
 
+  // Réponse de la famille quand une autorité pense avoir retrouvé la personne.
+  async function confirmer(retrouve) {
+    if (!retrouve && !confirm('Ce n\'est pas la bonne personne ? La recherche continue et les autorités sont prévenues.')) return;
+    try {
+      await api(`/api/avis/${a.id}/confirmation`, { method: 'POST', headers: enTetesAcces(a.id), body: JSON.stringify({ retrouve }) });
+      toast(retrouve ? 'Quelle joie ! L\'avis est clos.' : 'Compris : la recherche continue.', 'success');
+      vueDetail(a.id);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  const proprio = !!(a.proprietaire || token);
   const wa = a.contact_tel ? telDigits(a.contact_tel).replace(/^\+/, '') : '';
   const infos = [
     ['Catégorie', TYPES[a.type]],
@@ -340,19 +365,34 @@ async function vueDetail(id) {
     a.age != null && ['Âge', `${a.age} ans`],
     a.taille_cm && ['Taille', `≈ ${a.taille_cm} cm`],
     a.vetements && ['Vêtements portés', a.vetements],
+    a.immatriculation && ['Immatriculation', a.immatriculation],
+    a.numero_serie && [a.type === 'vehicule' ? 'N° de châssis' : 'N° de série / IMEI', a.numero_serie],
     ['Quartier / localité', a.ville],
     a.lieu && ['Lieu précis', a.lieu],
-    [a.statut === 'perdu' ? 'Depuis le' : 'Trouvé le', dateFr(a.date_evenement)],
+    [DATES[a.statut], dateFr(a.date_evenement)],
   ].filter(Boolean);
+  // Informations réservées (auteur, autorités, admin) : identité vérifiée du déclarant.
+  const reserve = [
+    a.compte_nom && ['Déclarant (identité vérifiée)', `${a.compte_nom} · ${a.compte_tel}`],
+    a.lien && ['Lien avec la personne', LIENS[a.lien]],
+    a.reference_plainte && ['Référence plainte / déclaration', a.reference_plainte],
+  ].filter(Boolean);
+  const etatVisage = a.type === 'personne' && a.photo && a.visage != null && {
+    0: '⚠️ Aucun visage net sur la photo : la reconnaissance faciale des autorités ne peut pas aider. Une photo de face, récente, est préférable.',
+    1: '✓ Photo utilisable par les autorités pour la reconnaissance faciale.',
+    2: '⚠️ Plusieurs visages sur la photo : la reconnaissance faciale est désactivée pour cet avis.',
+  }[a.visage];
 
   // Contact sécurisé : le témoin écrit via la plateforme, sans voir le numéro de la famille.
-  const temoForm = !a.prive && h('form', { class: 'temoignage no-print', novalidate: true },
-    h('h3', {}, '✉️ Écrire via la plateforme'),
+  const suspect = a.type === 'suspect';
+  const temoForm = !a.prive && !a.resolu && h('form', { class: 'temoignage no-print', novalidate: true },
+    h('h3', {}, suspect ? '✉️ Informer les enquêteurs' : '✉️ Écrire via la plateforme'),
     champ('Votre message', h('textarea', { name: 'message', required: true, minlength: 5, maxlength: 1000, rows: 3,
-      placeholder: a.statut === 'perdu' ? 'Où et quand l\'avez-vous vu(e) ? Tout détail compte.' : 'Pourquoi pensez-vous que c\'est à vous ?' })),
+      placeholder: suspect ? 'Où et quand ? Ne tentez rien vous-même.'
+        : a.statut === 'trouve' ? 'Pourquoi pensez-vous que c\'est à vous ?' : 'Où et quand l\'avez-vous vu(e) ? Tout détail compte.' })),
     champ('Votre téléphone (facultatif)', h('input', { name: 'contact', type: 'tel', pattern: '\\+?[\\d\\s.\\-]{6,20}', autocomplete: 'tel', placeholder: 'Pour être rappelé' })),
     h('button', { class: 'btn btn-primary', type: 'submit' }, 'Envoyer'),
-    h('small', { class: 'help' }, 'Transmis uniquement à la famille et aux autorités partenaires.'));
+    h('small', { class: 'help' }, suspect ? `Transmis uniquement à ${a.org_nom}.` : 'Transmis uniquement à la famille et aux autorités partenaires.'));
   if (temoForm) temoForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!temoForm.checkValidity()) return toast('Message trop court ou téléphone invalide.', 'error');
@@ -385,15 +425,34 @@ async function vueDetail(id) {
 
   $main.replaceChildren(h('article', { class: 'container narrow detail' },
     h('a', { href: '#/', class: 'back no-print' }, '← Tous les avis'),
+    a.verifie === 0 && h('div', { class: 'notice attente' },
+      h('strong', {}, '⏳ En attente de vérification — pas encore public'),
+      h('p', {}, proprio
+        ? `Pour protéger les enfants, une disparition est vérifiée par la police, la gendarmerie ou la protection de l'enfance avant publication. Présentez-vous au commissariat ou à la brigade le plus proche avec votre pièce d'identité et une photo, en donnant la référence n° ${a.id}.`
+        : 'Vérifiez l\'identité du déclarant et son lien avec la personne avant de publier.')),
+    a.a_confirmer === 1 && h('div', { class: 'notice confirmer no-print' },
+      h('strong', {}, '🎉 Une autorité pense avoir retrouvé la personne'),
+      proprio
+        ? [h('p', {}, 'Contactez l\'autorité indiquée dans le suivi ci-dessous. Quand vous l\'avez retrouvée, confirmez-le ici. Sans votre confirmation, la recherche continue.'),
+          h('div', { class: 'actions' },
+            h('button', { class: 'btn btn-success', onclick: () => confirmer(true) }, '✓ Oui, retrouvé(e)'),
+            h('button', { class: 'btn btn-ghost', onclick: () => confirmer(false) }, '✗ Ce n\'est pas la bonne personne'))]
+        : h('p', {}, 'En attente de la confirmation de la famille. La recherche reste ouverte.')),
     !!a.prive && h('p', { class: 'notice prive' }, a.statut === 'trouve'
-      ? '🔒 Signalement confidentiel : il n\'est pas publié. Seuls le déclarant et les autorités partenaires y ont accès.'
+      ? '🔒 Signalement confidentiel : il n\'est pas publié. Seuls le déclarant et les autorités habilitées y ont accès.'
       : '🔒 Cas résolu : l\'avis n\'est plus public afin de protéger la personne.'),
-    !a.prive && h('p', { class: `print-banner ${statutClass(a)}` }, a.resolu ? 'RETROUVÉ' : a.statut === 'perdu' ? 'AVIS DE RECHERCHE' : 'TROUVÉ'),
+    suspect && !a.resolu && h('p', { class: 'notice danger' },
+      '🚔 Ne tentez rien vous-même : n\'approchez pas cette personne. Appelez le 17 ou l\'unité indiquée. Toute violence est un délit.'),
+    !a.prive && h('p', { class: `print-banner ${statutClass(a)}` }, a.resolu ? 'RETROUVÉ' : BANNIERES[a.statut]),
     h('div', { class: 'detail-media' }, photoEl(a, 'detail-img'), badge(a)),
     h('h1', { class: 'detail-title' }, a.titre),
     a.org_nom && h('p', { class: 'org-badge' }, `${ORGS[a.org_type][0]} Publié par ${a.org_nom} `, h('span', { class: 'check' }, '✓ officiel')),
     h('dl', { class: 'facts' }, infos.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
     h('p', { class: 'description' }, a.description),
+    reserve.length > 0 && h('section', { class: 'reserve no-print' },
+      h('h2', {}, '🔐 Informations réservées'),
+      h('dl', { class: 'facts' }, reserve.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v))))),
+    etatVisage && proprio && h('p', { class: 'help no-print' }, etatVisage),
     a.suivis?.length > 0 && h('section', { class: 'timeline' },
       h('h2', {}, 'Suivi par les autorités'),
       h('ol', {}, a.suivis.map((s) => h('li', {},
@@ -401,26 +460,27 @@ async function vueDetail(id) {
           ` · ${ORGS[s.org_type][0]} ${s.org_nom} · ${dateFr(s.cree_le)}`),
         s.message && h('p', { class: 'tl-msg' }, s.message))))),
     h('section', { class: 'contact' },
-      h('h2', {}, a.prive ? 'Déclarant' : a.statut === 'perdu' ? 'Vous avez une information ?' : 'C\'est à vous ?'),
+      h('h2', {}, a.prive ? 'Déclarant' : suspect ? 'Vous l\'avez vu ?' : a.statut === 'trouve' ? 'C\'est à vous ?' : 'Vous avez une information ?'),
       contact, temoForm),
     temoins,
     !a.prive && h('p', { class: 'print-url' }, lien),
-    !a.prive && h('div', { class: 'actions no-print' },
+    !a.prive && a.verifie !== 0 && h('div', { class: 'actions no-print' },
       h('button', { class: 'btn btn-ghost', onclick: partager }, '↗ Partager'),
       h('a', { class: 'btn btn-ghost', href: `https://wa.me/?text=${encodeURIComponent(`${texteParta}\n${lien}`)}`, target: '_blank', rel: 'noopener' }, 'Diffuser sur WhatsApp'),
       h('button', { class: 'btn btn-ghost', onclick: () => print() }, '🖨 Imprimer l\'affiche'),
       a.lat != null && h('a', { class: 'btn btn-ghost', href: `https://www.google.com/maps/search/?api=1&query=${a.lat},${a.lng}`, target: '_blank', rel: 'noopener' }, '🗺 Voir sur la carte')),
-    token && h('section', { class: 'owner no-print' },
+    proprio && h('section', { class: 'owner no-print' },
       h('h2', {}, 'Gérer mon avis'),
       h('div', { class: 'actions' },
-        h('button', { class: 'btn btn-success', onclick: basculerResolu }, a.resolu ? 'Réactiver l\'avis' : (a.statut === 'perdu' ? '✓ Marquer comme retrouvé' : '✓ Marquer comme rendu')),
-        boutonSuivre(a.id, token),
+        h('button', { class: 'btn btn-success', onclick: basculerResolu }, a.resolu ? 'Réactiver l\'avis'
+          : a.statut === 'trouve' ? '✓ Marquer comme rendu' : a.type === 'suspect' ? '✓ Clore l\'avis' : '✓ Marquer comme retrouvé'),
+        boutonSuivre(a.id),
         h('button', { class: 'btn btn-danger', onclick: supprimer }, 'Supprimer'))),
     h('p', { class: 'published no-print' }, `Publié le ${dateFr(a.cree_le)}`,
       !a.prive && [' · ', h('button', { class: 'link', onclick: signaler }, 'Signaler un abus')])));
 }
 
-// ---------- Vue : formulaire ----------
+// ---------- Photos ----------
 // Le passage par canvas supprime les métadonnées EXIF (dont la position GPS).
 function versJpeg(bmp, max, qualite) {
   const ratio = Math.min(1, max / Math.max(bmp.width, bmp.height));
@@ -459,29 +519,138 @@ function segmente(legend, name, options, checked) {
       h('span', {}, txt))));
 }
 
-function vueFormulaire() {
+// ---------- Compte citoyen : identité vérifiée par SMS ----------
+let compteP;
+const monCompte = () => (compteP ??= api('/api/compte/moi').catch(() => { compteP = null; return null; }));
+const telLocal = (t) => t.replace(/^\+221/, '');
+
+// Connexion en deux étapes : numéro → code SMS (+ prénom et nom pour un nouveau compte).
+function blocConnexion(apres) {
+  let tel = '';
+  const zone = h('div', { class: 'connexion' });
+  const intro = h('div', { class: 'connexion-intro' },
+    h('h2', {}, '📱 Identifiez-vous en 30 secondes'),
+    h('p', {}, 'Pour empêcher les faux avis et protéger les enfants, chaque avis est rattaché à un numéro de téléphone vérifié. Gratuit. Votre numéro n\'est jamais publié sans votre accord.'));
+
+  function etape1() {
+    const input = h('input', { name: 'telephone', type: 'tel', required: true, autocomplete: 'tel', inputmode: 'tel', placeholder: '77 000 00 00', value: telLocal(tel) });
+    const btn = h('button', { class: 'btn btn-primary block', type: 'submit' }, 'Recevoir un code par SMS');
+    const f = h('form', { class: 'form', novalidate: true }, champ('Votre numéro de téléphone', input), btn);
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      btn.disabled = true;
+      try {
+        ({ telephone: tel } = await api('/api/compte/code', { method: 'POST', body: JSON.stringify({ telephone: input.value }) }));
+        etape2(false, '');
+      } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+    });
+    zone.replaceChildren(intro, f);
+  }
+
+  function etape2(nomRequis, valeurCode) {
+    const code = h('input', { name: 'code', required: true, inputmode: 'numeric', autocomplete: 'one-time-code', pattern: '[0-9]{6}', maxlength: 6, placeholder: '••••••', value: valeurCode, class: 'code-sms' });
+    const nom = nomRequis && h('input', { name: 'nom', required: true, minlength: 3, maxlength: 80, autocomplete: 'name', placeholder: 'Ex. : Awa Diop' });
+    const btn = h('button', { class: 'btn btn-primary block', type: 'submit' }, nomRequis ? 'Créer mon compte' : 'Valider');
+    const f = h('form', { class: 'form', novalidate: true },
+      champ(`Code reçu par SMS au ${tel}`, code),
+      nom && champ('Votre prénom et votre nom', nom, 'Votre vrai nom : il n\'est visible que par les autorités.'),
+      btn,
+      h('button', { type: 'button', class: 'link', onclick: etape1 }, 'Changer de numéro ou renvoyer un code'));
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      btn.disabled = true;
+      try {
+        const u = await api('/api/compte/connexion', { method: 'POST', body: JSON.stringify({ telephone: tel, code: code.value, nom: nom?.value }) });
+        compteP = Promise.resolve(u);
+        toast(`Bienvenue ${u.nom} !`, 'success');
+        apres(u);
+      } catch (err) {
+        if (err.data?.nom_requis && !nomRequis) return etape2(true, code.value);
+        toast(err.message, 'error');
+        btn.disabled = false;
+      }
+    });
+    zone.replaceChildren(intro, f);
+    (nom || code).focus();
+  }
+
+  etape1();
+  return zone;
+}
+
+// ---------- Vue : formulaire ----------
+const SITUATIONS = {
+  personne: [['perdu', 'Disparue'], ['trouve', 'Trouvée']],
+  animal: [['perdu', 'Perdu'], ['trouve', 'Trouvé'], ['vole', 'Volé']],
+  objet: [['perdu', 'Perdu'], ['trouve', 'Trouvé'], ['vole', 'Volé']],
+  vehicule: [['vole', 'Volé'], ['trouve', 'Trouvé / abandonné']],
+  suspect: [['recherche', 'Recherché']],
+};
+const TITRES = {
+  personne: ['Nom et prénom', 'Ex. : Awa Diop'],
+  animal: ['Nom ou description de l\'animal', 'Ex. : Bélier blanc « Thiopet »'],
+  objet: ['Objet', 'Ex. : Téléphone Samsung noir'],
+  vehicule: ['Véhicule', 'Ex. : Moto Jakarta rouge'],
+  suspect: ['Nom ou signalement', 'Ex. : Individu non identifié'],
+};
+
+// Affiche ou masque un bloc ; ses champs masqués sont désactivés (ni validés, ni envoyés).
+function montrer(el, visible) {
+  el.hidden = !visible;
+  el.querySelectorAll('input, select, textarea').forEach((i) => { i.disabled = !visible; });
+}
+
+async function vueFormulaire() {
   setTitle('Publier un avis');
+  $main.replaceChildren(h('div', { class: 'container narrow' }, h('div', { class: 'card skeleton tall' })));
+  const [org, compte] = await Promise.all([api('/api/pro/moi').catch(() => null), monCompte()]);
+  if (!org && !compte) {
+    $main.replaceChildren(h('div', { class: 'container narrow' },
+      h('a', { href: '#/', class: 'back' }, '← Retour'),
+      h('h1', {}, 'Publier un avis'),
+      blocConnexion(() => vueFormulaire())));
+    return;
+  }
+
   let photoData = null;
   const today = new Date().toISOString().slice(0, 10);
   const loc = champLocalite('ville', 'Quartier / localité');
-
   const preview = h('div', { class: 'photo-preview', hidden: true });
   const age = champ('Âge', h('input', { name: 'age', type: 'number', min: 0, max: 130, inputmode: 'numeric' }));
-  const titreLabel = document.createTextNode('Nom et prénom');
+  const titreLabel = document.createTextNode('');
   const titre = h('input', { name: 'titre', required: true, minlength: 2, maxlength: 120 });
   const blocPersonne = h('div', { class: 'bloc-personne' },
     segmente('Sexe', 'sexe', [['F', 'Fille / femme'], ['M', 'Garçon / homme'], ['', 'Je ne sais pas']], ''),
     champ('Taille approximative (cm)', h('input', { name: 'taille_cm', type: 'number', min: 30, max: 230, inputmode: 'numeric', placeholder: 'Ex. : 120' })),
     champ('Vêtements portés', h('textarea', { name: 'vetements', maxlength: 500, rows: 2, placeholder: 'Ex. : t-shirt jaune, short bleu, sandales' })));
+  const lien = champ('Votre lien avec la personne', h('select', { name: 'lien', required: true },
+    h('option', { value: '', selected: true, disabled: true }, 'Choisir…'),
+    Object.entries(LIENS).map(([v, t]) => h('option', { value: v }, t))));
+  const plainte = champ('N° de plainte ou de déclaration (facultatif)', h('input', { name: 'reference_plainte', maxlength: 60, placeholder: 'Ex. : PV 125/2026' }),
+    'Remis par la police ou la gendarmerie. Jamais publié ; il accélère la vérification.');
+  const immat = champ('Immatriculation', h('input', { name: 'immatriculation', maxlength: 20, autocapitalize: 'characters', placeholder: 'Ex. : DK-1234-AB' }));
+  const serieLabel = document.createTextNode('');
+  const serie = champ(serieLabel, h('input', { name: 'numero_serie', maxlength: 40, autocapitalize: 'characters' }),
+    'Masqué au public : seule une personne qui le saisit en entier peut vérifier l\'objet avant de l\'acheter.');
   const contactPublic = h('label', { class: 'consent' },
     h('input', { type: 'checkbox', name: 'contact_public', checked: true }),
     h('span', {}, 'Afficher mon téléphone publiquement. Décoché, les témoins vous écrivent via la plateforme.'));
-  const confidentiel = h('p', { class: 'notice prive' },
-    '🔒 Personne trouvée : ce signalement ne sera pas publié. Il est transmis aux autorités partenaires, qui le comparent aux avis de disparition et préviennent la famille.');
-  const avertissement = h('p', { class: 'notice' },
-    '⚠️ Disparition d\'une personne : prévenez d\'abord la police ou la gendarmerie (',
-    h('a', { href: 'tel:17' }, 'appeler le 17'), '). Cet avis complète leur action, il ne la remplace pas.');
-  const bandeauOfficiel = h('p', { class: 'org-badge', hidden: true });
+  const notices = {
+    verification: h('div', { class: 'notice attente' },
+      h('strong', {}, '🛡️ Vérification avant publication'),
+      h('p', {}, 'Pour protéger les enfants des faux avis, une disparition est vérifiée par la police, la gendarmerie ou la protection de l\'enfance avant d\'être publiée. Déclarez aussi la disparition au commissariat le plus proche (urgence : ',
+        h('a', { href: 'tel:17' }, '17'), ').')),
+    confidentiel: h('p', { class: 'notice prive' },
+      '🔒 Personne trouvée : ce signalement ne sera pas publié. Il est transmis aux autorités, qui le comparent aux avis de disparition et préviennent la famille. Restez avec la personne si vous le pouvez, en sécurité, et appelez le 17.'),
+    vol: h('p', { class: 'notice' },
+      '⚖️ Décrivez seulement ce qui a été volé. Ne nommez et n\'accusez personne, et ne publiez aucun visage : c\'est le rôle de la police. Déclarez le vol au 17.'),
+    suspect: h('p', { class: 'notice danger' },
+      '🚔 Avis officiel de recherche. Aucune alerte push n\'est envoyée (risque de violences). Le contact affiché est celui de votre unité.'),
+  };
+  const photoAide = document.createTextNode('');
+  const bandeau = org
+    ? h('p', { class: 'org-badge' }, `${ORGS[org.type][0]} Publié au nom de ${org.nom} `, h('span', { class: 'check' }, '✓ officiel'))
+    : h('p', { class: 'compte-ligne' }, `📱 Identité vérifiée : ${compte.nom} (${compte.telephone})`);
 
   const photoInput = h('input', {
     name: 'photo', type: 'file', accept: 'image/*',
@@ -497,53 +666,75 @@ function vueFormulaire() {
     },
   });
 
+  const types = [['personne', '👤 Personne'], ['animal', '🐾 Animal'], ['objet', '📦 Objet'], ['vehicule', '🚗 Véhicule'],
+    ...(org && ORG_SUSPECTS.includes(org.type) ? [['suspect', '🚔 Suspect']] : [])];
+  const situation = h('div');
+  const contact = h('div', { class: 'row' },
+    champ('Votre nom', h('input', { name: 'contact_nom', required: true, minlength: 2, maxlength: 80, autocomplete: 'name', value: (org?.nom || compte.nom).slice(0, 80) })),
+    champ('Téléphone de contact', h('input', { name: 'contact_tel', type: 'tel', required: true, pattern: '\\+?[\\d\\s.\\-]{6,20}', autocomplete: 'tel', placeholder: '+221 77 000 00 00', value: org?.telephone || compte.telephone }),
+      'Indicatif pays conseillé pour WhatsApp.'));
   const form = h('form', { class: 'form', novalidate: true },
-    segmente('Catégorie', 'type', [['personne', '👤 Personne'], ['animal', '🐾 Animal'], ['objet', '📦 Objet']], 'personne'),
-    segmente('Situation', 'statut', [['perdu', 'Perdu / disparu'], ['trouve', 'Trouvé']], 'perdu'),
-    avertissement,
-    confidentiel,
+    segmente('Catégorie', 'type', types, 'personne'),
+    situation,
+    ...Object.values(notices),
     champ(titreLabel, titre),
     age,
     blocPersonne,
+    immat,
+    serie,
     champ('Description', h('textarea', { name: 'description', required: true, minlength: 10, maxlength: 3000, rows: 5,
-      placeholder: 'Signes distinctifs, vêtements portés, couleur, marque, circonstances…' })),
+      placeholder: 'Signes distinctifs, couleur, marque, circonstances…' })),
     h('div', { class: 'row' },
       champ('Date', h('input', { name: 'date_evenement', type: 'date', required: true, max: today, value: today })),
       loc.el),
     champ('Lieu précis', h('input', { name: 'lieu', maxlength: 160, placeholder: 'Rue, école, marché, repère…' })),
-    champ('Photo', photoInput, 'Une photo récente et nette augmente fortement les chances.'),
+    champ('Photo', photoInput, photoAide),
     preview,
-    h('div', { class: 'row' },
-      champ('Votre nom', h('input', { name: 'contact_nom', required: true, minlength: 2, maxlength: 80, autocomplete: 'name' })),
-      champ('Téléphone', h('input', { name: 'contact_tel', type: 'tel', required: true, pattern: '\\+?[\\d\\s.\\-]{6,20}', autocomplete: 'tel', placeholder: '+221 77 000 00 00' }),
-        'Indicatif pays conseillé pour WhatsApp.')),
+    lien,
+    plainte,
+    contact,
     contactPublic,
     h('label', { class: 'consent' },
       h('input', { type: 'checkbox', name: 'consent', required: true }),
-      h('span', {}, 'Je certifie que les informations sont exactes et que j\'ai le droit de partager cette photo.')),
+      h('span', {}, 'Je certifie que les informations sont exactes. Une fausse déclaration peut entraîner des poursuites.')),
     h('button', { class: 'btn btn-primary block', type: 'submit' }, 'Publier l\'avis'));
 
+  const bouton = () => form.querySelector('[type=submit]');
+  function majSituations() {
+    const t = form.type.value;
+    const actuel = form.statut?.value;
+    const options = SITUATIONS[t];
+    situation.replaceChildren(segmente('Situation', 'statut', options, options.some(([v]) => v === actuel) ? actuel : options[0][0]));
+  }
+  function majChamps() {
+    const t = form.type.value, st = form.statut.value;
+    const personne = t === 'personne';
+    const disparition = personne && st === 'perdu' && !org;
+    const prive = personne && st === 'trouve';
+    montrer(age, personne || t === 'animal');
+    montrer(blocPersonne, personne);
+    montrer(immat, t === 'vehicule');
+    montrer(serie, t === 'vehicule' || t === 'objet');
+    serieLabel.data = t === 'vehicule' ? 'N° de châssis (facultatif)' : 'N° de série ou IMEI (facultatif)';
+    montrer(lien, disparition);
+    montrer(plainte, disparition || st === 'vole');
+    montrer(contact, t !== 'suspect');
+    montrer(contactPublic, !prive && t !== 'suspect');
+    notices.verification.hidden = !disparition;
+    notices.confidentiel.hidden = !prive;
+    notices.vol.hidden = st !== 'vole';
+    notices.suspect.hidden = t !== 'suspect';
+    [titreLabel.data, titre.placeholder] = prive ? ['Nom et prénom (si connus)', 'Ex. : inconnu, environ 6 ans'] : TITRES[t];
+    photoAide.data = personne
+      ? 'Photo récente, de face, la personne seule sur la photo : elle permet aussi aux autorités de la reconnaître.'
+      : t === 'suspect' ? 'Photo fournie dans le cadre de l\'enquête.' : 'Photo de l\'animal, de l\'objet ou du véhicule seul, sans visage.';
+    bouton().textContent = prive ? '🔒 Transmettre aux autorités' : disparition ? 'Envoyer pour vérification' : 'Publier l\'avis';
+  }
   form.addEventListener('change', (e) => {
+    if (e.target.name === 'type') majSituations();
     if (e.target.name === 'type' || e.target.name === 'statut') majChamps();
   });
-  const TITRES = {
-    personne: ['Nom et prénom', 'Ex. : Awa Diop'],
-    animal: ['Nom ou description de l\'animal', 'Ex. : Chat roux « Minou »'],
-    objet: ['Objet', 'Ex. : Sac noir avec papiers'],
-  };
-  const bouton = () => form.querySelector('[type=submit]');
-  const estPrive = () => form.type.value === 'personne' && form.statut.value === 'trouve';
-  function majChamps() {
-    const estPersonne = form.type.value === 'personne';
-    age.hidden = form.type.value === 'objet';
-    blocPersonne.hidden = !estPersonne;
-    [titreLabel.data, titre.placeholder] = estPersonne && form.statut.value === 'trouve'
-      ? ['Nom et prénom (si connus)', 'Ex. : inconnu, environ 6 ans'] : TITRES[form.type.value];
-    avertissement.hidden = !(estPersonne && form.statut.value === 'perdu');
-    confidentiel.hidden = !estPrive();
-    contactPublic.hidden = estPrive();
-    bouton().textContent = estPrive() ? '🔒 Transmettre aux autorités' : 'Publier l\'avis';
-  }
+  majSituations();
   majChamps();
 
   form.addEventListener('submit', async (e) => {
@@ -559,21 +750,21 @@ function vueFormulaire() {
     const btn = bouton();
     btn.disabled = true;
     btn.textContent = 'Envoi…';
-    const data = Object.fromEntries(new FormData(form));
+    const data = Object.fromEntries(new FormData(form)); // les champs masqués (désactivés) n'y sont pas
     delete data.consent;
     delete data.photo; // le fichier brut n'est jamais envoyé : seule la version compressée part
     delete data.miniature;
     data.contact_public = form.contact_public.checked;
-    if (form.type.value === 'objet') data.age = '';
-    if (form.type.value !== 'personne') { delete data.sexe; delete data.taille_cm; delete data.vetements; }
     Object.assign(data, photoData || {});
     const { lat, lng } = loc.valeur();
     Object.assign(data, { lat, lng });
     try {
       const r = await api('/api/avis', { method: 'POST', body: JSON.stringify(data) });
       mesAvis.set(r.id, r.token);
-      vueConfirmation(r.id, r.token, r.alertes, data.ville, { prive: r.prive, type: data.type, statut: data.statut, miniature: photoData?.miniature });
+      vueConfirmation(r.id, r.token, r.alertes, data.ville,
+        { prive: r.prive, attente: r.en_attente, type: data.type, statut: data.statut, miniature: photoData?.miniature });
     } catch (err) {
+      if (err.data?.connexion) { compteP = null; return vueFormulaire(); }
       (err.data?.champs || []).map((n) => (n === 'position' ? 'ville' : n))
         .forEach((n) => form.elements[n]?.setAttribute('aria-invalid', 'true'));
       toast(err.message, 'error');
@@ -585,51 +776,51 @@ function vueFormulaire() {
   $main.replaceChildren(h('div', { class: 'container narrow' },
     h('a', { href: '#/', class: 'back' }, '← Retour'),
     h('h1', {}, 'Publier un avis'),
-    h('p', { class: 'lead' }, 'Gratuit, sans inscription. Les champs marqués * sont obligatoires.'),
-    bandeauOfficiel,
+    h('p', { class: 'lead' }, 'Gratuit. Les champs marqués * sont obligatoires.'),
+    bandeau,
     form));
-  // Organisation connectée : l'avis porte son badge officiel et ses coordonnées.
-  api('/api/pro/moi').then((o) => {
-    if (!o) return;
-    bandeauOfficiel.replaceChildren(`${ORGS[o.type][0]} Publié au nom de ${o.nom} `, h('span', { class: 'check' }, '✓ officiel'));
-    bandeauOfficiel.hidden = false;
-    if (!form.contact_nom.value) form.contact_nom.value = o.nom.slice(0, 80);
-    if (!form.contact_tel.value) form.contact_tel.value = o.telephone;
-  }).catch(() => {});
 }
 
-function vueConfirmation(id, token, alertes = 0, zone = '', { prive = false, type, statut, miniature } = {}) {
+function vueConfirmation(id, token, alertes = 0, zone = '', { prive = false, attente = false, type, statut, miniature } = {}) {
   const gestion = `${location.origin}/#/gerer/${id}/${token}`;
   const similaires = h('section', { class: 'similaires', 'aria-live': 'polite' });
-  // Objet ou animal avec photo : annonces visuellement proches dans l'autre sens (perdu ↔ trouvé).
-  if (miniature && (type === 'objet' || type === 'animal')) {
-    api('/api/recherche-photo', { method: 'POST', body: JSON.stringify({ photo: miniature, type, statut: statut === 'perdu' ? 'trouve' : 'perdu' }) })
+  // Objet, animal ou véhicule avec photo : annonces visuellement proches dans l'autre sens (perdu/volé ↔ trouvé).
+  if (miniature && ['objet', 'animal', 'vehicule'].includes(type)) {
+    api('/api/recherche-photo', { method: 'POST', body: JSON.stringify({ photo: miniature, type, statut: statut === 'trouve' ? undefined : 'trouve' }) })
+      .then((liste) => liste.filter((a) => a.id !== id && (statut !== 'trouve' || a.statut !== 'trouve')))
       .then((liste) => liste.length && similaires.append(
-        h('h2', {}, statut === 'perdu' ? '📷 Déjà signalés et qui ressemblent' : '📷 Avis de perte qui ressemblent'),
+        h('h2', {}, statut === 'trouve' ? '📷 Avis de perte ou de vol qui ressemblent' : '📷 Déjà signalés et qui ressemblent'),
         h('div', { class: 'grid' }, liste.slice(0, 6).map(carteScore))))
       .catch(() => {});
   }
+  const [icone, titre] = attente ? ['⏳', 'Avis enregistré : vérification en cours'] : prive ? ['🔒', 'Signalement transmis'] : ['✓', 'Avis publié'];
   $main.replaceChildren(h('div', { class: 'container narrow confirm' },
-    h('div', { class: 'confirm-icon', 'aria-hidden': 'true' }, prive ? '🔒' : '✓'),
-    h('h1', {}, prive ? 'Signalement transmis' : 'Avis publié'),
-    prive
-      ? h('p', { class: 'lead' }, 'Merci. Ce signalement n\'est pas public : les autorités partenaires le comparent aux avis de disparition et préviennent la famille. Si la personne est en danger, appelez le 17.')
-      : [h('p', { class: `alert-sent ${alertes ? 'ok' : ''}` }, alertes
-        ? `🔔 Alerte envoyée à ${alertes} personne${alertes > 1 ? 's' : ''} autour de ${zone}.`
-        : '🔔 Personne n\'est encore abonné aux alertes de cette zone.'),
-      h('p', { class: 'lead' }, 'Partagez-le maintenant sur WhatsApp : chaque partage compte.')],
+    h('div', { class: 'confirm-icon', 'aria-hidden': 'true' }, icone),
+    h('h1', {}, titre),
+    attente
+      ? [h('p', { class: 'lead' }, 'Pour protéger les enfants, une disparition n\'est publiée qu\'après vérification par une autorité.'),
+        h('ol', { class: 'etapes' },
+          h('li', {}, 'Rendez-vous au commissariat ou à la brigade de gendarmerie le plus proche, avec votre pièce d\'identité et une photo de la personne.'),
+          h('li', {}, 'Donnez la référence de votre avis : ', h('strong', {}, `n° ${id}`), '.'),
+          h('li', {}, 'Dès la vérification, l\'avis est publié et les habitants du quartier sont alertés.'))]
+      : prive
+        ? h('p', { class: 'lead' }, 'Merci. Ce signalement n\'est pas public : les autorités le comparent aux avis de disparition et préviennent la famille. Si la personne est en danger, appelez le 17.')
+        : [h('p', { class: `alert-sent ${alertes ? 'ok' : ''}` }, alertes
+          ? `🔔 Alerte envoyée à ${alertes} personne${alertes > 1 ? 's' : ''} autour de ${zone}.`
+          : type === 'suspect' ? '🚔 Avis officiel publié (sans alerte push).' : '🔔 Personne n\'est encore abonné aux alertes de cette zone.'),
+        h('p', { class: 'lead' }, 'Partagez-le maintenant sur WhatsApp : chaque partage compte.')],
     h('div', { class: 'actions center' },
-      h('a', { class: 'btn btn-primary', href: `#/avis/${id}` }, prive ? 'Voir mon signalement' : 'Voir l\'avis'),
-      prive
+      h('a', { class: 'btn btn-primary', href: `#/avis/${id}` }, attente || prive ? 'Voir mon avis' : 'Voir l\'avis'),
+      attente || prive
         ? h('a', { class: 'btn btn-ghost', href: 'tel:17' }, '📞 Appeler le 17')
         : h('a', { class: 'btn btn-whatsapp', href: `https://wa.me/?text=${encodeURIComponent(`Aidez-nous à partager cet avis 🙏\n${lienAvis(id)}`)}`, target: '_blank', rel: 'noopener' }, 'Diffuser sur WhatsApp')),
     h('div', { class: 'suivre' },
       h('p', {}, 'Soyez prévenu dès qu\'un témoignage, une autorité ou une correspondance concerne votre avis.'),
-      boutonSuivre(id, token)),
+      boutonSuivre(id)),
     similaires,
     h('div', { class: 'secret' },
-      h('h2', {}, '🔑 Votre lien de gestion'),
-      h('p', {}, 'Gardez-le précieusement : il permet de marquer l\'avis comme résolu ou de le supprimer depuis un autre appareil. Ne le partagez pas.'),
+      h('h2', {}, '🔑 Lien de gestion de secours'),
+      h('p', {}, 'Votre avis est lié à votre compte. Ce lien permet aussi de le gérer sans connexion : gardez-le pour vous.'),
       h('input', { class: 'secret-input', readonly: true, value: gestion, 'aria-label': 'Lien de gestion', onfocus: (e) => e.target.select() }),
       h('button', { class: 'btn btn-ghost', onclick: async () => { await navigator.clipboard.writeText(gestion); toast('Lien de gestion copié.'); } }, 'Copier le lien'))));
   focusMain();
@@ -638,19 +829,31 @@ function vueConfirmation(id, token, alertes = 0, zone = '', { prive = false, typ
 // ---------- Vue : mes avis ----------
 async function vueMesAvis() {
   setTitle('Mes avis');
-  const ids = Object.keys(mesAvis.all());
-  const grille = h('div', { class: 'grid' });
-  $main.replaceChildren(h('div', { class: 'container' },
-    h('h1', {}, 'Mes avis'),
-    h('p', { class: 'lead' }, 'Avis publiés depuis cet appareil.'),
-    grille));
-  if (!ids.length) {
-    grille.append(h('div', { class: 'empty' }, h('p', {}, 'Vous n\'avez encore publié aucun avis.'),
-      h('a', { href: '#/nouveau', class: 'btn btn-primary' }, 'Publier un avis')));
-    return;
+  const grille = h('div', { class: 'grid', 'aria-live': 'polite' }, h('div', { class: 'card skeleton' }));
+  const page = h('div', { class: 'container' }, h('h1', {}, 'Mes avis'));
+  $main.replaceChildren(page);
+  const compte = await monCompte();
+  if (compte) {
+    page.append(h('p', { class: 'compte-ligne' }, `📱 ${compte.nom} · ${compte.telephone} · `,
+      h('button', { class: 'link', onclick: async () => {
+        await api('/api/compte/deconnexion', { method: 'POST' }).catch(() => {});
+        compteP = null;
+        vueMesAvis();
+      } }, 'Se déconnecter')));
+  } else {
+    page.append(h('div', { class: 'narrow-box' }, blocConnexion(() => vueMesAvis())));
   }
+  page.append(grille);
+  const liste = compte ? await api('/api/compte/avis').catch(() => []) : [];
+  // Avis gérés par lien de secours sur cet appareil.
+  const connus = new Set(liste.map((a) => String(a.id)));
+  const ids = Object.keys(mesAvis.all()).filter((id) => !connus.has(id));
   const res = await Promise.allSettled(ids.map((id) => api(`/api/avis/${id}`, { headers: enTetesAcces(id) })));
-  res.forEach((r, i) => { if (r.status === 'fulfilled') grille.append(carte(r.value)); else if (r.reason?.message === 'Avis introuvable.') mesAvis.del(ids[i]); });
+  res.forEach((r, i) => { if (r.status === 'fulfilled') liste.push(r.value); else if (r.reason?.message === 'Avis introuvable.') mesAvis.del(ids[i]); });
+  liste.sort((x, y) => (y.cree_le > x.cree_le ? 1 : -1));
+  grille.replaceChildren(...(liste.length ? liste.map(carte) : [h('div', { class: 'empty' },
+    h('p', {}, compte ? 'Vous n\'avez encore publié aucun avis.' : 'Connectez-vous pour retrouver vos avis.'),
+    h('a', { href: '#/nouveau', class: 'btn btn-primary' }, 'Publier un avis'))]));
 }
 
 // ---------- Vue : recherche par photo ----------
@@ -694,10 +897,12 @@ function vuePhoto() {
   $main.replaceChildren(h('div', { class: 'container' },
     h('a', { href: '#/', class: 'back' }, '← Retour'),
     h('h1', {}, '📷 Recherche par photo'),
-    h('p', { class: 'lead' }, 'Photographiez un objet ou un animal : la plateforme trouve les annonces qui lui ressemblent.'),
+    h('p', { class: 'lead' }, 'Photographiez un objet, un animal ou un véhicule : la plateforme trouve les annonces qui lui ressemblent.'),
+    h('p', { class: 'help' }, 'Pour une personne trouvée, ne cherchez pas vous-même : ', h('a', { href: '#/nouveau' }, 'signalez-la aux autorités'),
+      '. Elles seules comparent les visages, pour la sécurité de tous.'),
     h('div', { class: 'filters' },
-      groupeChips(etat, 'type', [['objet', '📦 Objets'], ['animal', '🐾 Animaux']], 'Catégorie', chercher),
-      groupeChips(etat, 'statut', [['trouve', 'Parmi les trouvés'], ['perdu', 'Parmi les perdus']], 'Chercher', chercher)),
+      groupeChips(etat, 'type', [['objet', '📦 Objets'], ['animal', '🐾 Animaux'], ['vehicule', '🚗 Véhicules']], 'Catégorie', chercher),
+      groupeChips(etat, 'statut', [['trouve', 'Parmi les trouvés'], ['perdu', 'Parmi les perdus'], ['vole', 'Parmi les volés']], 'Chercher', chercher)),
     h('div', { class: 'photo-search' },
       h('label', { class: 'btn btn-primary photo-pick' }, '📷 Prendre ou choisir une photo', input),
       apercu),
@@ -705,7 +910,41 @@ function vuePhoto() {
     resultats));
 }
 
+// ---------- Vue : vérifier avant d'acheter (anti-recel) ----------
+function vueVerifier() {
+  setTitle('Vérifier avant d\'acheter');
+  const resultat = h('div', { 'aria-live': 'polite' });
+  const input = h('input', { name: 'numero', required: true, minlength: 5, maxlength: 40, autocapitalize: 'characters', autocomplete: 'off',
+    placeholder: 'Ex. : DK-1234-AB ou 356938035643809' });
+  const btn = h('button', { class: 'btn btn-primary block', type: 'submit' }, '🔎 Vérifier');
+  const form = h('form', { class: 'form', novalidate: true },
+    champ('Plaque, numéro de châssis, IMEI ou numéro de série', input, 'IMEI d\'un téléphone : composez *#06#. Saisissez le numéro en entier.'), btn);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    btn.disabled = true;
+    try {
+      const liste = await api(`/api/verifier?numero=${encodeURIComponent(input.value)}`);
+      resultat.replaceChildren(liste.length
+        ? h('div', { class: 'notice danger verif' },
+          h('strong', {}, '⚠️ Signalé volé ou perdu. N\'achetez pas.'),
+          h('p', {}, 'Acheter un bien volé est un délit (recel). Prévenez la police au 17.'),
+          h('ul', {}, liste.map((a) => h('li', {}, h('a', { href: `#/avis/${a.id}` }, a.titre), ` · ${statutLabel(a)} à ${a.ville} le ${dateFr(a.date_evenement)}`))))
+        : h('div', { class: 'notice ok verif' },
+          h('strong', {}, '✓ Aucun signalement pour ce numéro.'),
+          h('p', {}, 'Cela ne garantit pas que le bien est sûr : exigez une facture ou une carte grise au nom du vendeur.')));
+    } catch (err) { toast(err.message, 'error'); } finally { btn.disabled = false; }
+  });
+  $main.replaceChildren(h('div', { class: 'container narrow' },
+    h('a', { href: '#/', class: 'back' }, '← Retour'),
+    h('h1', {}, '🔎 Vérifier avant d\'acheter'),
+    h('p', { class: 'lead' }, 'Moto, voiture, téléphone d\'occasion : vérifiez en un instant qu\'il n\'a pas été déclaré volé.'),
+    form, resultat));
+}
+
 // ---------- Rapprochements (autorités et admin) ----------
+// Une distance de visage n'est qu'un indice : deux personnes différentes peuvent se ressembler.
+const libelleVisage = (d) => (d < 0.4 ? 'visage très ressemblant' : d < 0.45 ? 'visage ressemblant' : 'visage peut-être ressemblant');
+
 function blocRapprochements(url, headers = {}, apres = null) {
   const el = h('div', { class: 'rapprochements', 'aria-live': 'polite' }, h('div', { class: 'card skeleton' }));
   async function charger() {
@@ -725,12 +964,14 @@ function blocRapprochements(url, headers = {}, apres = null) {
             h('a', { href: `#/avis/${p.id}` }, p.titre),
             h('p', { class: 'meta' }, `${descPersonne(p)}${p.distance_km != null ? ` · ${p.distance_km} km` : ''} · disparu(e) le ${dateFr(p.date_evenement)}`)),
           h('span', { class: 'score-pill' }, `${p.score}/100`),
+          !p.verifie && h('span', { class: 'official attente' }, '⏳ Déclarant non vérifié'),
+          p.visage_distance != null && h('span', { class: `score-pill visage ${p.visage_distance < 0.45 ? 'fort' : ''}` }, `🧑 ${libelleVisage(p.visage_distance)}`),
           h('button', { class: 'btn btn-success small', onclick: async (e) => {
-            if (!confirm(`Confirmer que la personne trouvée correspond à « ${p.titre} » ? La famille sera prévenue et les deux avis seront clôturés.`)) return;
+            if (!confirm(`Confirmer que la personne trouvée correspond à « ${p.titre} » ?\n\nVérifiez d'abord l'identité en personne : une ressemblance ne suffit jamais. La famille sera prévenue et devra confirmer.`)) return;
             e.currentTarget.disabled = true;
             try {
               await api(url, { method: 'POST', headers, body: JSON.stringify({ perdu_id: p.id, trouve_id: t.id }) });
-              toast('Rapprochement confirmé. Famille prévenue.', 'success');
+              toast('Famille prévenue : elle doit confirmer sur le site.', 'success');
               apres ? apres() : charger().catch(() => {});
             } catch (err) { toast(err.message, 'error'); }
           } }, 'Confirmer'))))
@@ -762,12 +1003,12 @@ async function obtenirAbonnement() {
 }
 
 // Famille : notifications pour un avis précis (témoignages, suivi des autorités, correspondances).
-function boutonSuivre(id, token) {
+function boutonSuivre(id) {
   const btn = h('button', { type: 'button', class: 'btn btn-ghost', onclick: async () => {
     btn.disabled = true;
     try {
       const sub = await obtenirAbonnement();
-      await api(`/api/avis/${id}/suivre`, { method: 'POST', headers: { 'X-Token': token }, body: JSON.stringify({ abonnement: sub.toJSON() }) });
+      await api(`/api/avis/${id}/suivre`, { method: 'POST', headers: enTetesAcces(id), body: JSON.stringify({ abonnement: sub.toJSON() }) });
       btn.textContent = '✓ Notifications activées';
       toast('Vous serez prévenu des nouvelles de cet avis.', 'success');
     } catch (e) { btn.disabled = false; toast(e.message, 'error'); }
@@ -888,11 +1129,16 @@ async function vueAdmin() {
     if (!confirm('Supprimer définitivement cet avis (fausse annonce) ?')) return;
     await api(`/api/admin/avis/${a.id}`, opts('DELETE')); toast('Avis supprimé.'); vueAdmin();
   });
+  const bloquer = (a) => a.user_id && bouton('Bloquer le compte', 'btn-danger', async () => {
+    if (!confirm(`Bloquer le compte ${a.compte_tel} ? Il ne pourra plus se connecter ni publier.`)) return;
+    await api(`/api/admin/utilisateurs/${a.user_id}`, opts('POST', { bloque: true })); toast('Compte bloqué.'); vueAdmin();
+  });
   const ligne = (a, meta, ...boutons) => h('div', { class: 'admin-row' },
     photoEl(a, 'admin-img', true),
     h('div', { class: 'admin-info' },
       h('a', { href: `#/avis/${a.id}` }, a.titre),
-      h('p', { class: 'meta' }, `${a.prive ? '🔒 Confidentiel · ' : ''}${TYPES[a.type]} · ${statutLabel(a)} · ${a.ville} · ${a.contact_tel}`),
+      h('p', { class: 'meta' }, `${a.prive ? '🔒 Confidentiel · ' : ''}${a.verifie ? '' : '⏳ En attente · '}${TYPES[a.type]} · ${statutLabel(a)} · ${a.ville} · ${a.contact_tel}`),
+      a.compte_tel && h('p', { class: 'meta' }, `Compte : ${a.compte_nom} · ${a.compte_tel}${a.lien ? ` · ${LIENS[a.lien] || a.lien}` : ''}`),
       meta && h('p', { class: 'meta warn' }, meta)),
     h('div', { class: 'actions' }, boutons));
 
@@ -900,7 +1146,7 @@ async function vueAdmin() {
   page.append(h('h2', {}, 'Avis signalés ou masqués'),
     h('p', { class: 'help' }, '« Rétablir » remet l\'avis en ligne et le protège contre les faux signalements.'),
     h('div', { class: 'admin-list' }, avis.length
-      ? avis.map((a) => ligne(a, `${a.masque ? '🚫 Masqué par une autorité · ' : ''}${a.signalements} signalement(s)`, valider(a, 'Rétablir'), cloturer(a), supprimer(a)))
+      ? avis.map((a) => ligne(a, `${a.masque ? '🚫 Masqué par une autorité · ' : ''}${a.signalements} signalement(s)`, valider(a, 'Rétablir'), cloturer(a), supprimer(a), bloquer(a)))
       : h('p', { class: 'empty' }, 'Aucun avis signalé. 🎉')));
 
   // Personnes trouvées à rapprocher des disparitions
@@ -911,11 +1157,21 @@ async function vueAdmin() {
   // Nouveaux avis à vérifier
   const nouveaux = h('div', { class: 'admin-list' }, h('div', { class: 'card skeleton' }));
   page.append(h('h2', { class: 'section-title' }, 'Nouveaux avis à vérifier'),
-    h('p', { class: 'help' }, 'Vérifiez la cohérence, la photo et les informations sur les mineurs. « Vérifier » protège l\'avis contre les faux signalements.'),
+    h('p', { class: 'help' }, 'Vérifiez la cohérence, la photo et les informations sur les mineurs. Une disparition « en attente » n\'est publiée qu\'après vérification de l\'identité du déclarant.'),
     nouveaux);
   api('/api/admin/nouveaux', opts('GET')).then((liste) => nouveaux.replaceChildren(...(liste.length
-    ? liste.map((a) => ligne(a, a.type === 'personne' && a.age != null && a.age < 18 ? '🧒 Mineur : vérifiez photo et informations' : '', valider(a, '✓ Vérifier'), cloturer(a), supprimer(a)))
+    ? liste.map((a) => ligne(a, a.type === 'personne' && a.age != null && a.age < 18 ? '🧒 Mineur : vérifiez photo et informations' : '',
+      valider(a, a.verifie ? '✓ Vérifier' : '✓ Vérifier et publier'), cloturer(a), supprimer(a), bloquer(a)))
     : [h('p', { class: 'empty' }, 'Tout est vérifié. 🎉')]))).catch((e) => nouveaux.replaceChildren(h('p', { class: 'help' }, e.message)));
+
+  // Journal des actions sensibles (accès aux données confidentielles, recherches par visage…)
+  const journalEl = h('div', { class: 'journal' }, h('div', { class: 'card skeleton' }));
+  page.append(h('h2', { class: 'section-title' }, '📜 Journal des actions sensibles'), journalEl);
+  api('/api/admin/journal', opts('GET')).then((liste) => journalEl.replaceChildren(liste.length
+    ? h('ul', { class: 'journal-liste' }, liste.map((j) => h('li', {},
+      h('span', { class: 'meta' }, `${dateFr(j.cree_le)} · ${j.acteur}`), ` ${j.action}`,
+      j.avis_id ? [' · ', h('a', { href: `#/avis/${j.avis_id}` }, `avis ${j.avis_id}`)] : '', j.detail ? ` · ${j.detail}` : '')))
+    : h('p', { class: 'empty' }, 'Aucune action enregistrée.'))).catch((e) => journalEl.replaceChildren(h('p', { class: 'help' }, e.message)));
 
   // Organisations partenaires
   const acces = h('div', { 'aria-live': 'polite' });
@@ -1043,7 +1299,16 @@ async function vuePro() {
   const liste = h('div', { class: 'pro-list', 'aria-live': 'polite' });
   const tuile = (n, label, cls = '') => h('div', { class: `stat ${cls}` }, h('strong', {}, String(n)), h('span', {}, label));
 
+  const verificateur = ORG_VERIFICATEURS.includes(org.type);
+  const sensibleOrg = ORG_SENSIBLES.includes(org.type);
+  async function suivi(a, action, message) {
+    const r = await api(`/api/pro/avis/${a.id}/suivi`, { method: 'POST', body: JSON.stringify({ action, message }) });
+    toast(r.alertes ? `Enregistré · ${r.alertes} alerte(s) envoyée(s).` : 'Suivi enregistré.', 'success');
+    charger();
+  }
+
   function ligne(a) {
+    const enAttente = !a.verifie && !a.masque;
     const action = h('select', { 'aria-label': `Action pour ${a.titre}` },
       Object.entries(SUIVIS).map(([v, [i, t]]) => h('option', { value: v }, `${i} ${t}`)));
     const message = h('input', { maxlength: 500, placeholder: 'Message public (motif obligatoire pour masquer)', 'aria-label': 'Message' });
@@ -1051,12 +1316,23 @@ async function vuePro() {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (action.value === 'masque' && !confirm('Masquer cet avis au public ? L\'administrateur sera informé.')) return;
-      try {
-        await api(`/api/pro/avis/${a.id}/suivi`, { method: 'POST', body: JSON.stringify({ action: action.value, message: message.value }) });
-        toast('Suivi enregistré.', 'success');
-        charger();
-      } catch (err) { toast(err.message, 'error'); }
+      try { await suivi(a, action.value, message.value); } catch (err) { toast(err.message, 'error'); }
     });
+    // Disparition déclarée par un citoyen : rien n'est public avant vérification par une autorité.
+    const verification = enAttente && verificateur && h('div', { class: 'notice attente' },
+      h('strong', {}, '⏳ Disparition à vérifier avant publication'),
+      h('p', {}, 'Appelez le déclarant, vérifiez son identité et son lien avec la personne (pièce d\'identité, livret de famille). En cas de doute, ne publiez pas : un faux avis peut servir à retrouver un enfant pour lui nuire.'),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn btn-success small', onclick: async (e) => {
+          if (!confirm('Vous avez vérifié l\'identité du déclarant et son lien avec la personne ?\n\nL\'avis sera publié et les alertes envoyées.')) return;
+          e.currentTarget.disabled = true;
+          try { await suivi(a, 'verifie', 'Identité du déclarant vérifiée par les autorités.'); } catch (err) { e.currentTarget.disabled = false; toast(err.message, 'error'); }
+        } }, '✅ Vérifié : publier'),
+        h('button', { class: 'btn btn-danger small', onclick: async () => {
+          const motif = prompt('Motif (faux avis, déclarant non joignable, pas de lien…) :');
+          if (!motif || !motif.trim()) return;
+          try { await suivi(a, 'masque', motif.trim()); } catch (err) { toast(err.message, 'error'); }
+        } }, '🚫 Refuser')));
     const temoins = a.nb_temoignages > 0 && h('div', { class: 'temoins-liste', hidden: true });
     const voirTemoins = temoins && h('button', { type: 'button', class: 'link', 'aria-expanded': 'false', onclick: async () => {
       const ouvert = temoins.hidden;
@@ -1072,15 +1348,58 @@ async function vuePro() {
       photoEl(a, 'pro-img', true),
       h('div', { class: 'pro-info' },
         h('div', { class: 'pro-badges' }, badge(a), a.masque ? h('span', { class: 'badge muted' }, '🚫 Masqué') : null,
+          enAttente && h('span', { class: 'official attente' }, '⏳ À vérifier'),
+          !!a.a_confirmer && h('span', { class: 'official confirmer' }, '🎉 Attente confirmation famille'),
           !!a.prive && h('span', { class: 'official prive' }, '🔒 Confidentiel'),
           marqueOfficielle(a) && h('span', { class: 'official' }, marqueOfficielle(a))),
         a.masque ? h('strong', { class: 'pro-title' }, a.titre) : h('a', { href: `#/avis/${a.id}`, class: 'pro-title' }, a.titre),
         h('p', { class: 'meta' }, `${TYPES[a.type]} · ${a.type === 'personne' ? descPersonne(a) : a.ville} · ${dateFr(a.date_evenement)}`),
         a.vetements && h('p', { class: 'meta' }, `Vêtements : ${a.vetements}`),
+        (a.immatriculation || a.numero_serie) && h('p', { class: 'meta' },
+          [a.immatriculation && `Plaque : ${a.immatriculation}`, a.numero_serie && `N° de série : ${a.numero_serie}`].filter(Boolean).join(' · ')),
         h('p', { class: 'meta' }, `Contact : ${a.contact_nom} · `, h('a', { href: `tel:${telDigits(a.contact_tel)}` }, a.contact_tel)),
+        a.compte_tel && h('p', { class: 'meta' }, `Compte vérifié par SMS : ${a.compte_nom} · `,
+          h('a', { href: `tel:${telDigits(a.compte_tel)}` }, a.compte_tel), a.lien ? ` · lien : ${LIENS[a.lien] || a.lien}` : ''),
+        a.reference_plainte && h('p', { class: 'meta' }, `Plainte : ${a.reference_plainte}`),
         a.signalements > 0 && h('p', { class: 'meta warn' }, `⚠️ ${a.signalements} signalement(s) d'internautes`),
-        voirTemoins, temoins),
+        voirTemoins, temoins, verification),
       form);
+  }
+
+  // Recherche par visage : réservée aux autorités habilitées, journalisée, résultats = simples pistes.
+  function blocRechercheVisage() {
+    const etatV = { statut: 'perdu' };
+    const res = h('div', { class: 'visage-resultats', 'aria-live': 'polite' });
+    const input = h('input', { type: 'file', accept: 'image/*', capture: 'environment', class: 'visually-hidden' });
+    input.addEventListener('change', async () => {
+      const f = input.files[0];
+      input.value = '';
+      if (!f) return;
+      res.replaceChildren(h('p', { class: 'help' }, 'Analyse du visage…'));
+      try {
+        const { photo } = await compresserPhoto(f);
+        const r = await api('/api/pro/recherche-visage', { method: 'POST', body: JSON.stringify({ photo, statut: etatV.statut }) });
+        if (r.visages !== 1) {
+          return res.replaceChildren(h('p', { class: 'notice' }, r.visages === 0
+            ? 'Aucun visage net détecté. Prenez la photo de face, bien éclairée, visage en grand.'
+            : `${r.visages} visages détectés. Cadrez une seule personne.`));
+        }
+        res.replaceChildren(
+          h('p', { class: 'notice danger' }, '⚠️ Simple indice. Une ressemblance n\'est jamais une identification : vérifiez l\'identité (pièce, famille, témoins) avant toute décision.'),
+          ...(r.resultats.length ? r.resultats.map((p) => h('article', { class: 'rappro-trouve' },
+            photoEl(p, 'pro-img', true),
+            h('div', {},
+              h('a', { href: `#/avis/${p.id}`, class: 'pro-title' }, p.titre),
+              h('p', { class: 'meta' }, `${descPersonne(p)} · ${dateFr(p.date_evenement)}${p.prive ? ' · 🔒 confidentiel' : ''}`),
+              h('span', { class: `score-pill visage ${p.visage_distance < 0.45 ? 'fort' : ''}` }, `🧑 ${libelleVisage(p.visage_distance)}`))))
+            : [h('p', { class: 'help' }, 'Aucun visage ressemblant parmi les avis en cours.')]));
+      } catch (err) { res.replaceChildren(h('p', { class: 'help' }, err.message)); }
+    });
+    return h('div', { class: 'photo-search' },
+      groupeChips(etatV, 'statut', [['perdu', 'Parmi les disparus'], ['trouve', 'Parmi les personnes trouvées']], 'Chercher', () => res.replaceChildren()),
+      h('label', { class: 'btn btn-primary photo-pick' }, '📷 Photo du visage', input),
+      h('p', { class: 'help' }, 'La photo n\'est pas conservée. Chaque recherche est enregistrée au journal (100 par jour).'),
+      res);
   }
 
   async function charger() {
@@ -1093,12 +1412,22 @@ async function vuePro() {
     stats.replaceChildren(
       tuile(avis.length, etat.resolu === '1' ? 'Résolus' : 'Avis actifs'),
       tuile(avis.filter((a) => a.type === 'personne' && a.statut === 'perdu').length, 'Personnes disparues', 'alert'),
-      tuile(avis.filter((a) => !a.nb_suivis).length, 'Sans suivi', 'warn'));
+      tuile(avis.filter((a) => !a.verifie && !a.masque).length, 'À vérifier', 'warn'),
+      tuile(avis.filter((a) => !a.nb_suivis).length, 'Sans suivi'));
     liste.replaceChildren(...(avis.length ? avis.map(ligne) : [h('p', { class: 'empty' }, 'Aucun avis dans votre zone.')]));
   }
 
   const exporter = h('a', { class: 'btn btn-ghost', href: '/api/pro/avis.csv', download: '',
     onclick: (e) => { e.currentTarget.href = `/api/pro/avis.csv?${new URLSearchParams(etat)}`; } }, '⬇ Export tableur');
+  const boutonNotifs = h('button', { class: 'btn btn-ghost', onclick: async () => {
+    boutonNotifs.disabled = true;
+    try {
+      const sub = await obtenirAbonnement();
+      await api('/api/pro/notifications', { method: 'POST', body: JSON.stringify({ abonnement: sub.toJSON() }) });
+      boutonNotifs.textContent = '✓ Alertes activées';
+      toast('Cet appareil recevra les avis à vérifier et les correspondances.', 'success');
+    } catch (err) { boutonNotifs.disabled = false; toast(err.message, 'error'); }
+  } }, '🔔 Alertes autorités');
 
   $main.replaceChildren(h('div', { class: 'container' },
     h('div', { class: 'pro-head' },
@@ -1109,14 +1438,18 @@ async function vuePro() {
       h('div', { class: 'actions' },
         h('a', { class: 'btn btn-primary', href: '#/nouveau' }, '＋ Avis officiel'),
         h('a', { class: 'btn btn-ghost', href: '#/alertes' }, '🔔 Alertes de ma zone'),
+        boutonNotifs,
         exporter,
         h('button', { class: 'btn btn-ghost', onclick: async () => { await api('/api/pro/deconnexion', { method: 'POST' }).catch(() => {}); vueProConnexion(); } }, 'Déconnexion'))),
-    h('h2', { class: 'section-title' }, '🔎 Personnes trouvées à rapprocher'),
-    blocRapprochements('/api/pro/rapprochements', {}, vuePro),
+    sensibleOrg && [
+      h('h2', { class: 'section-title' }, '🔎 Personnes trouvées à rapprocher'),
+      blocRapprochements('/api/pro/rapprochements', {}, vuePro),
+      h('h2', { class: 'section-title' }, '🧑 Recherche par visage'),
+      blocRechercheVisage()],
     h('h2', { class: 'section-title' }, 'Avis de ma zone'),
     stats,
     h('div', { class: 'filters' },
-      groupeChips(etat, 'type', [['', 'Tout'], ['personne', 'Personnes'], ['animal', 'Animaux'], ['objet', 'Objets']], 'Catégorie', charger),
+      groupeChips(etat, 'type', [['', 'Tout'], ['personne', 'Personnes'], ['animal', 'Animaux'], ['objet', 'Objets'], ['vehicule', 'Véhicules'], ['suspect', 'Suspects']], 'Catégorie', charger),
       groupeChips(etat, 'resolu', [['0', 'En cours'], ['1', 'Résolus']], 'État', charger)),
     liste));
   charger();
@@ -1142,6 +1475,7 @@ function router() {
   else if (route === 'pro') vuePro();
   else if (route === 'partenaires') vuePartenaires();
   else if (route === 'photo') vuePhoto();
+  else if (route === 'verifier') vueVerifier();
   else vueListe();
   focusMain();
 }
