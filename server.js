@@ -12,7 +12,11 @@ const smile = require('./smile');
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+// Clé admin courte = devinable : refusée (administration désactivée).
+const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').length >= 24 ? process.env.ADMIN_TOKEN : '';
+// Second facteur : seuls ces numéros, connectés par code SMS, peuvent administrer (journal nominatif).
+const ADMIN_TELEPHONES = (process.env.ADMIN_TELEPHONES || '').split(',').map((t) => normaliserTel(t.trim())).filter(Boolean);
+const SAUVEGARDES_JOURS = Number(process.env.SAUVEGARDES_JOURS) || 7;
 const REPORTS_TO_HIDE = 3;
 const MAX_PHOTO_BYTES = 3 * 1024 * 1024;
 const MAX_THUMB_BYTES = 400 * 1024;
@@ -241,6 +245,8 @@ for (const [nom, def] of [['protege', 'INTEGER NOT NULL DEFAULT 0'], ['lat', 'RE
 for (const table of ['identites', 'identites_archives']) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === 'smile')) db.exec(`ALTER TABLE ${table} ADD COLUMN smile BLOB`);
 }
+const journalAncien = !db.prepare('PRAGMA table_info(journal)').all().some((c) => c.name === 'sceau');
+if (journalAncien) db.exec('ALTER TABLE journal ADD COLUMN sceau TEXT');
 // Anciennes bases : les contraintes CHECK (catégories, situations) ne s'élargissent qu'en reconstruisant la table.
 {
   const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'avis'").get().sql;
@@ -394,9 +400,37 @@ const accusation = (...textes) => {
 const hmac = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('hex');
 
 // Journal des accès sensibles.
-const stmtJournal = db.prepare('INSERT INTO journal (acteur, action, avis_id, detail) VALUES (?, ?, ?, ?)');
-const acteur = (req) => (req.org ? `org:${req.org.id} ${req.org.nom}` : req.user ? `compte:${req.user.id} ${req.user.telephone}` : 'admin');
-const journal = (req, action, avisId = null, detail = null) => stmtJournal.run(acteur(req), action, avisId, detail);
+// Infalsifiable : chaque ligne est scellée avec la précédente (HMAC). Modifier ou supprimer une ligne
+// casse la chaîne, et refaire les sceaux exige SECRET. Une seule instance écrit le journal.
+const stmtJournal = db.prepare('INSERT INTO journal (acteur, action, avis_id, detail, cree_le, sceau) VALUES (?, ?, ?, ?, ?, ?)');
+const sceller = (precedent, j) => hmac(`${precedent}|${j.acteur}|${j.action}|${j.avis_id ?? ''}|${j.detail ?? ''}|${j.cree_le}`);
+// Lignes d'avant le scellement : scellées une seule fois, à l'ajout de la colonne. Ensuite, un sceau
+// effacé n'est jamais refait : il reste une rupture.
+if (journalAncien) {
+  let precedent = '';
+  for (const j of db.prepare('SELECT * FROM journal ORDER BY id').all()) {
+    precedent = sceller(precedent, j);
+    db.prepare('UPDATE journal SET sceau = ? WHERE id = ?').run(precedent, j.id);
+  }
+}
+let dernierSceau = db.prepare('SELECT sceau FROM journal ORDER BY id DESC LIMIT 1').get()?.sceau || '';
+function verifierJournal() {
+  let precedent = '', lignes = 0;
+  for (const j of db.prepare('SELECT * FROM journal ORDER BY id').iterate()) {
+    if (j.sceau !== sceller(precedent, j)) return { ok: false, lignes, rupture: j.id };
+    precedent = j.sceau;
+    lignes++;
+  }
+  return { ok: true, lignes };
+}
+const acteur = (req) => (req.org ? `org:${req.org.id} ${req.org.nom}`
+  : req.admin ? `admin${req.user ? ` ${req.user.telephone}` : ''}`
+  : req.user ? `compte:${req.user.id} ${req.user.telephone}` : 'admin');
+function journal(req, action, avisId = null, detail = null) {
+  const j = { acteur: acteur(req), action, avis_id: avisId, detail, cree_le: new Date().toISOString().slice(0, 19).replace('T', ' ') };
+  dernierSceau = sceller(dernierSceau, j);
+  stmtJournal.run(j.acteur, action, avisId, detail, j.cree_le, dernierSceau);
+}
 
 // Cas clos : les données biométriques ne sont plus nécessaires, elles sont effacées.
 const effacerVisage = (avisId) => db.prepare('DELETE FROM visages WHERE avis_id = ?').run(avisId);
@@ -1154,7 +1188,9 @@ function estProprietaire(req, row) {
   return tokenValide(row, req.get('X-Token'));
 }
 
-const estAdmin = (req) => egalSecret(ADMIN_TOKEN, req.get('X-Admin'));
+// Deux facteurs : la clé, et (si ADMIN_TELEPHONES est défini) un compte connecté par SMS sur un numéro autorisé.
+const estAdmin = (req) => egalSecret(ADMIN_TOKEN, req.get('X-Admin'))
+  && (!ADMIN_TELEPHONES.length || ADMIN_TELEPHONES.includes(req.user?.telephone));
 
 // Accès complet : administrateur, auteur, ou autorité (les signalements confidentiels
 // ne sont ouverts qu'à la Police, la Gendarmerie, aux hôpitaux et à la protection de l'enfance).
@@ -1464,8 +1500,18 @@ app.post('/api/alertes/supprimer', limiteur(60, 60 * 1000), (req, res) => {
 
 // ---------- Modération (activée seulement si ADMIN_TOKEN est défini) ----------
 const admin = express.Router();
-admin.use(limiteur(60, 60 * 1000), (req, res, next) =>
-  egalSecret(ADMIN_TOKEN, req.get('X-Admin')) ? next() : res.status(403).json({ erreur: 'Clé admin invalide.' }));
+// Seuls les échecs comptent : au-delà de 20 en 15 min, plus aucune tentative n'est examinée depuis cette IP.
+const echecsAdmin = new Map();
+setInterval(() => echecsAdmin.clear(), 15 * 60 * 1000).unref();
+admin.use((req, res, next) => {
+  if ((echecsAdmin.get(req.ip) || 0) >= 20) return res.status(429).json({ erreur: 'Trop de tentatives. Réessayez plus tard.' });
+  if (estAdmin(req)) { req.admin = true; return next(); }
+  echecsAdmin.set(req.ip, (echecsAdmin.get(req.ip) || 0) + 1);
+  // « connexion » seulement après une clé valide : rien n'est révélé sans la clé.
+  res.status(403).json(egalSecret(ADMIN_TOKEN, req.get('X-Admin'))
+    ? { erreur: 'Connectez-vous avec un numéro administrateur (code SMS).', connexion: true }
+    : { erreur: 'Clé admin invalide.' });
+});
 
 admin.get('/signales', (req, res) => {
   res.json(db.prepare(`SELECT ${ALL_COLS}, signalements, protege, masque FROM avis
@@ -1556,6 +1602,7 @@ admin.post('/identites/:id', (req, res) => {
 admin.get('/journal', (req, res) => {
   res.json(db.prepare('SELECT * FROM journal ORDER BY id DESC LIMIT 300').all());
 });
+admin.get('/journal/integrite', (req, res) => res.json(verifierJournal()));
 
 // ---------- Organisations : gestion par l'admin ----------
 const scrypt = (mdp, sel) => new Promise((ok, ko) => crypto.scrypt(mdp, sel, 64, (e, k) => (e ? ko(e) : ok(k))));
@@ -1849,8 +1896,34 @@ app.use((err, req, res, _next) => {
   });
 });
 
+// Sauvegarde quotidienne cohérente (copier un SQLite en marche peut donner une copie corrompue).
+// À copier hors du serveur avec uploads/, identites/ et les clés (ou fournir SECRET et IDENTITE_KEY).
+const SAUVEGARDES_DIR = path.join(DATA_DIR, 'sauvegardes');
+function sauvegarder() {
+  try {
+    fs.mkdirSync(SAUVEGARDES_DIR, { recursive: true, mode: 0o700 });
+    const fichier = path.join(SAUVEGARDES_DIR, `avis-${new Date().toISOString().slice(0, 10)}.db`);
+    fs.rmSync(fichier, { force: true });
+    db.exec(`VACUUM INTO '${fichier.replace(/'/g, "''")}'`);
+    fs.chmodSync(fichier, 0o600);
+    const anciennes = fs.readdirSync(SAUVEGARDES_DIR).filter((f) => /^avis-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort().slice(0, -SAUVEGARDES_JOURS);
+    for (const f of anciennes) fs.rmSync(path.join(SAUVEGARDES_DIR, f));
+    // Ancre hors de la base : les journaux de l'hébergeur gardent l'état du journal chaque jour.
+    const n = db.prepare('SELECT COUNT(*) AS n FROM journal').get().n;
+    console.log(`Sauvegarde ${path.basename(fichier)} · journal : ${n} lignes, dernier sceau ${dernierSceau.slice(0, 16)}`);
+  } catch (e) { console.error('🚨 Sauvegarde impossible :', e.message); }
+}
+
 const server = app.listen(PORT, () => {
   console.log(`Avis de recherche → http://localhost:${PORT}`);
+  const integrite = db.prepare('PRAGMA quick_check').get();
+  if (Object.values(integrite)[0] !== 'ok') console.error('🚨 Base de données endommagée :', integrite);
+  const j = verifierJournal();
+  if (!j.ok) console.error(`🚨 Journal modifié : chaîne rompue à la ligne ${j.rupture}.`);
+  sauvegarder();
+  setInterval(sauvegarder, 24 * 60 * 60 * 1000).unref();
+  if (process.env.ADMIN_TOKEN && !ADMIN_TOKEN) console.warn('⚠️ ADMIN_TOKEN trop court (24 caractères minimum) : administration désactivée.');
+  if (ADMIN_TOKEN && !ADMIN_TELEPHONES.length) console.warn('⚠️ ADMIN_TELEPHONES non défini : administration protégée par la seule clé.');
   if (!process.env.IDENTITE_KEY) console.warn('⚠️ IDENTITE_KEY non définie : clé de chiffrement des pièces d\'identité stockée avec les données (DATA_DIR).');
   if (!sms.configure()) console.warn('⚠️ SMS_PROVIDER non configuré : aucun compte citoyen ne peut être créé.');
   if (smile.partiel) console.warn('⚠️ Smile ID désactivé : SMILE_PARTNER_ID, SMILE_API_KEY et SMILE_CALLBACK_URL sont tous nécessaires.');

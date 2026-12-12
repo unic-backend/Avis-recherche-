@@ -1431,6 +1431,8 @@ async function vueAdmin() {
   const action = (fn) => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message, 'error'); } };
   let avis;
   try { avis = await api('/api/admin/signales', opts('GET')); } catch (e) {
+    // Clé valide : reste le second facteur (numéro administrateur vérifié par SMS).
+    if (e.data?.connexion) return page.append(h('p', { class: 'notice attente' }, e.message), blocConnexion(() => vueAdmin()));
     sessionStorage.removeItem('admin');
     toast(e.message, 'error');
     return vueAdmin();
@@ -1508,7 +1510,11 @@ async function vueAdmin() {
 
   // Journal des actions sensibles (accès aux données confidentielles, recherches par visage…)
   const journalEl = h('div', { class: 'journal' }, h('div', { class: 'card skeleton' }));
-  page.append(h('h2', { class: 'section-title' }, '📜 Journal des actions sensibles'), journalEl);
+  const integrite = h('div', { 'aria-live': 'polite' });
+  page.append(h('h2', { class: 'section-title' }, '📜 Journal des actions sensibles'), integrite, journalEl);
+  api('/api/admin/journal/integrite', opts('GET')).then((r) => integrite.replaceChildren(h('p', { class: `notice ${r.ok ? 'ok' : 'danger'}` }, r.ok
+    ? `🔒 Journal intact : ${r.lignes} actions scellées, aucune modification.`
+    : `🚨 Journal modifié : chaîne rompue à l'action n° ${r.rupture}. Prévenez immédiatement le responsable sécurité.`))).catch(() => {});
   api('/api/admin/journal', opts('GET')).then((liste) => journalEl.replaceChildren(liste.length
     ? h('ul', { class: 'journal-liste' }, liste.map((j) => h('li', {},
       h('span', { class: 'meta' }, `${dateFr(j.cree_le)} · ${j.acteur}`), ` ${j.action}`,

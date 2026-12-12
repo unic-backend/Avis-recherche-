@@ -50,7 +50,9 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 |---------------|----------|--------------------------------------------------------|
 | `PORT`        | `3000`   | Port HTTP                                              |
 | `DATA_DIR`    | `./data` | Base SQLite + photos (à sauvegarder)                   |
-| `ADMIN_TOKEN` | —        | Clé de la page de modération (longue et secrète)       |
+| `ADMIN_TOKEN` | —        | Clé de la page de modération : 24 caractères minimum, sinon administration désactivée |
+| `ADMIN_TELEPHONES` | —   | Numéros administrateurs (virgules). Second facteur : clé + compte connecté par SMS sur un de ces numéros |
+| `SAUVEGARDES_JOURS` | `7` | Sauvegardes quotidiennes de la base conservées dans `DATA_DIR/sauvegardes` |
 | `VAPID_SUBJECT` | `mailto:alertes@example.org` | Contact exigé par les services push : **mettre votre e-mail** |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | générées dans `DATA_DIR/vapid.json` | Clés des notifications (ne jamais les changer après lancement) |
 | `PUBLICATIONS_PAR_HEURE` | `10` | Publications max par heure et par IP |
@@ -73,8 +75,11 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 ## Production
 
 - Servir en HTTPS (obligatoire pour la PWA et le partage).
-- Monter `DATA_DIR` sur un disque persistant et le sauvegarder.
-- Définir `ADMIN_TOKEN` (ex. `openssl rand -base64 32`). Page admin : `/#/admin` (signalements + accès des autorités).
+- Monter `DATA_DIR` sur un disque persistant. Sauvegarde : copier hors du serveur `sauvegardes/` (copie cohérente
+  faite chaque jour ; ne jamais copier `avis.db` en marche), `uploads/`, `identites/` et les clés (ou fournir
+  `SECRET` et `IDENTITE_KEY` par l'environnement et les garder à part). Tester une restauration avant le lancement.
+- Définir `ADMIN_TOKEN` (ex. `openssl rand -base64 32`) **et `ADMIN_TELEPHONES`**. Page admin : `/#/admin`.
+  Retirer un numéro de la liste retire l'accès. Au démarrage : contrôle d'intégrité de la base et du journal.
 - Vérifier les numéros d'urgence affichés (`URGENCES` dans `public/app.js`) avant le lancement.
 - Surveillance : `GET /healthz`.
 - Sauvegarder `vapid.json` : le perdre désabonne tout le monde.
@@ -123,6 +128,10 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
 - **Vols** : objets, animaux, motos et voitures. Plaque, châssis, IMEI : `/#/verifier` (numéro entier
   obligatoire ; le n° de série est masqué au public).
 - **Journal** : accès aux données confidentielles, vérifications, recherches par visage, blocages (`/#/admin`).
+  Nominatif (numéro de l'administrateur). **Scellé** : chaque action est chaînée à la précédente (HMAC avec
+  `SECRET`) ; une modification ou un effacement dans la base est signalé (page admin, démarrage). Le sceau du
+  jour est écrit dans les journaux de l'hébergeur (ancre hors de la base). Limite : qui détient `SECRET` et la base
+  peut tout refaire, d'où `SECRET` hors du disque et les ancres à conserver.
 
 ## Reconnaissance faciale
 

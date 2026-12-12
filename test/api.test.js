@@ -10,7 +10,7 @@ const path = require('node:path');
 
 const PORT = 3900 + Math.floor(Math.random() * 90);
 const BASE = `http://127.0.0.1:${PORT}`;
-const ADMIN = 'cle-admin-test';
+const ADMIN = 'cle-admin-test-0123456789abcdef';
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'avis-test-'));
 let srv;
 
@@ -160,6 +160,7 @@ before(async () => {
     env: {
       ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 100, PUBLICATIONS_PAR_JOUR: 1000, SMS_PROVIDER: 'console',
       PUSH_HOSTS: '127.0.0.1', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: '', https_proxy: '', NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1',
+      ADMIN_TELEPHONES: '77 555 00 99',
       SMILE_PARTNER_ID: '1234', SMILE_API_KEY: 'cle-smile-test', SMILE_CALLBACK_URL: `${BASE}/api/smile/resultat`,
       SMILE_SERVEUR: `https://127.0.0.1:${smileSrv.address().port}/v1`,
     },
@@ -171,6 +172,8 @@ before(async () => {
     srv.on('exit', (c) => ko(new Error(`serveur arrêté (${c})`)));
   });
   COMPTE = await connecter('77 555 00 01');
+  // Administrateur : clé + numéro autorisé connecté par SMS (second facteur).
+  A.Cookie = await connecter('77 555 00 99', 'Admin Plateforme');
   // Le compte de test publie : identité vérifiée par l'administrateur.
   const id = await identifier(COMPTE, 'a');
   assert.equal((await req('POST', `/api/admin/identites/${id}`, { body: { decision: 'verifie' }, headers: A })).status, 200);
@@ -257,10 +260,10 @@ test('signalements : masquage, puis validation admin protège', async () => {
   await req('POST', `/api/avis/${id}/signaler`, { body: {} });
   await req('POST', `/api/avis/${id}/signaler`, { body: {} });
   assert.equal((await req('GET', '/api/admin/signales', { headers: { 'X-Admin': 'faux' } })).status, 403);
-  const liste = await req('GET', '/api/admin/signales', { headers: { 'X-Admin': ADMIN } });
+  const liste = await req('GET', '/api/admin/signales', { headers: A });
   assert.equal(liste.data.find((a) => a.id === id).signalements, 1);
-  assert.equal((await req('POST', `/api/admin/avis/${id}/valider`, { body: {}, headers: { 'X-Admin': ADMIN } })).status, 200);
-  const apres = await req('GET', '/api/admin/signales', { headers: { 'X-Admin': ADMIN } });
+  assert.equal((await req('POST', `/api/admin/avis/${id}/valider`, { body: {}, headers: A })).status, 200);
+  const apres = await req('GET', '/api/admin/signales', { headers: A });
   assert.ok(!apres.data.some((a) => a.id === id));
 });
 
@@ -401,9 +404,9 @@ test('autorités : suivi officiel public, masquage et retrouvé', async () => {
   assert.equal((await req('POST', `/api/pro/avis/${faux.id}/suivi`, { body: { action: 'masque' }, headers: C })).status, 400);
   await req('POST', `/api/pro/avis/${faux.id}/suivi`, { body: { action: 'masque', message: 'Famille jointe : faux avis.' }, headers: C });
   assert.equal((await req('GET', `/api/avis/${faux.id}`)).status, 404);
-  const mod = await req('GET', '/api/admin/signales', { headers: { 'X-Admin': ADMIN } });
+  const mod = await req('GET', '/api/admin/signales', { headers: A });
   assert.equal(mod.data.find((a) => a.id === faux.id)?.masque, 1);
-  await req('POST', `/api/admin/avis/${faux.id}/valider`, { body: {}, headers: { 'X-Admin': ADMIN } });
+  await req('POST', `/api/admin/avis/${faux.id}/valider`, { body: {}, headers: A });
   assert.equal((await req('GET', `/api/avis/${faux.id}`)).status, 200, 'admin peut rétablir');
 
   // « Retrouvé » par une autorité : la recherche continue jusqu'à la confirmation de la famille.
@@ -434,7 +437,7 @@ test('autorités : publication officielle, annuaire, désactivation', async () =
   assert.deepEqual(annuaire.data.map((o) => o.nom), ['Commissariat de Médina']);
   assert.equal(annuaire.data[0].identifiant, undefined, 'aucune donnée de connexion publique');
 
-  await req('POST', `/api/admin/organisations/${policeId}`, { body: { actif: false }, headers: { 'X-Admin': ADMIN } });
+  await req('POST', `/api/admin/organisations/${policeId}`, { body: { actif: false }, headers: A });
   assert.equal((await req('GET', '/api/pro/moi', { headers: C })).data, null, 'session coupée');
   assert.equal((await req('GET', '/api/pro/avis', { headers: C })).status, 401);
   assert.equal((await req('GET', '/api/partenaires')).data.length, 0);
@@ -462,7 +465,7 @@ test('contact sécurisé : témoignage transmis à la famille et aux autorités'
   assert.equal((await req('GET', `/api/avis/${id}/temoignages`)).status, 403, 'jamais public');
   const fam = await req('GET', `/api/avis/${id}/temoignages`, { headers: { 'X-Token': token } });
   assert.equal(fam.data[0].message, 'Vu au marché Sandaga vers 15 h.');
-  const adm = await req('GET', `/api/avis/${id}/temoignages`, { headers: { 'X-Admin': ADMIN } });
+  const adm = await req('GET', `/api/avis/${id}/temoignages`, { headers: A });
   assert.equal(adm.data[0].contact, '77 000 11 22');
 });
 
@@ -679,7 +682,7 @@ test('véhicules volés : vérifier avant d\'acheter', async () => {
 });
 
 test('reconnaissance faciale : réservée aux autorités, indice seulement', async () => {
-  const P = { 'X-Admin': ADMIN };
+  const P = A;
   // Photo d'objet montrant un visage : refusée (empêche de publier la photo d'un « suspect »).
   const visageObjet = await req('POST', '/api/avis', { body: avisValide({ type: 'objet', statut: 'vole', titre: 'Sac', age: '', photo: visages.visage('b') }) });
   assert.equal(visageObjet.status, 400);
@@ -915,6 +918,38 @@ test('Smile ID : pièce contrôlée par le prestataire, résultat relu chez Smil
   }
   smileVerdict = { ResultCode: '0810', ResultText: 'Document Verified' };
   assert.equal((await req('POST', `/api/admin/identites/${id}`, { body: { decision: 'refuse', motif: 'Pièce expirée' }, headers: A })).status, 200);
+});
+
+test('administration : deux facteurs, journal nominatif et scellé, sauvegarde', async () => {
+  const cleSeule = await req('GET', '/api/admin/journal', { headers: { 'X-Admin': ADMIN } });
+  assert.equal(cleSeule.status, 403);
+  assert.equal(cleSeule.data.connexion, true, 'clé valide : second facteur demandé');
+  assert.equal((await req('GET', '/api/admin/journal', { headers: { 'X-Admin': ADMIN, Cookie: COMPTE } })).status, 403, 'numéro non autorisé');
+  const fausseCle = await req('GET', '/api/admin/journal', { headers: { 'X-Admin': 'x'.repeat(32), Cookie: A.Cookie } });
+  assert.equal(fausseCle.status, 403);
+  assert.equal(fausseCle.data.connexion, undefined, 'rien révélé sans la clé');
+  const journal = (await req('GET', '/api/admin/journal', { headers: A })).data;
+  const ligne = journal.findLast((j) => j.action === 'identite_verifiee'); // la plus ancienne : identité de COMPTE
+  assert.equal(ligne.acteur, 'admin +221775550099', 'journal nominatif');
+
+  // Journal scellé : une modification directe dans la base est détectée.
+  const integrite = async () => (await req('GET', '/api/admin/journal/integrite', { headers: A })).data;
+  assert.equal((await integrite()).ok, true);
+  const { DatabaseSync } = require('node:sqlite');
+  const base = new DatabaseSync(path.join(DATA_DIR, 'avis.db'));
+  base.prepare('UPDATE journal SET acteur = ? WHERE id = ?').run('inconnu', ligne.id);
+  assert.deepEqual(await integrite(), { ok: false, lignes: journal.filter((j) => j.id < ligne.id).length, rupture: ligne.id });
+  base.prepare('UPDATE journal SET acteur = ? WHERE id = ?').run(ligne.acteur, ligne.id);
+  base.close();
+  assert.equal((await integrite()).ok, true);
+
+  // Sauvegarde du jour : copie cohérente et lisible.
+  const dossier = path.join(DATA_DIR, 'sauvegardes');
+  assert.deepEqual(fs.readdirSync(dossier), [`avis-${new Date().toISOString().slice(0, 10)}.db`]);
+  const copie = new DatabaseSync(path.join(dossier, fs.readdirSync(dossier)[0]));
+  assert.equal(copie.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.ok(copie.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('identites', 'journal')").all().length === 2, 'schéma complet');
+  copie.close();
 });
 
 test('limite anti-spam des publications', async () => {
