@@ -518,3 +518,19 @@ select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px
 .comparaison img, .comparaison .placeholder { width: 100%; height: auto; aspect-ratio: 3 / 4; object-fit: cover; border-radius: var(--radius-sm); background: var(--surface-2); }
 .comparaison figcaption { font-size: .8rem; color: var(--muted); margin-top: .25rem; }
 .resultat-visage .meta { white-space: normal; overflow: visible; }
+
+/* ---------- Vérification d'identité ---------- */
+.slot-vide[data-icone]::before { content: attr(data-icone); }
+.slot-bloc { display: grid; gap: .35rem; align-content: start; }
+.slot-bloc[hidden] { display: none; }
+.visage-slots.trois { grid-template-columns: repeat(3, 1fr); }
+@media (max-width: 520px) { .visage-slots.trois { grid-template-columns: 1fr 1fr; } }
+.identite { display: grid; gap: .75rem; }
+.identite-images { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: .5rem; }
+.identite-images figure { margin: 0; text-align: center; }
+.identite-images img { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: var(--radius-sm); background: var(--surface-2); }
+.identite-images figcaption { font-size: .75rem; color: var(--muted); }
+.identite-carte { padding: 1rem; display: grid; gap: .75rem; }
+.identite-panneau:empty { display: none; }
+.identite-panneau { margin: .75rem 0; padding: .75rem; border-radius: var(--radius-sm); background: var(--surface); }
+.visage-slot.paysage { aspect-ratio: 4 / 3; }

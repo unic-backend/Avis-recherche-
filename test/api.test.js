@@ -110,6 +110,20 @@ async function connecter(tel, nom = 'Awa Ndiaye') {
   assert.equal(r2.status, 200, JSON.stringify(r2.data));
   return r2.headers.get('set-cookie').split(';')[0];
 }
+// Dossier d'identité complet (pièce, selfies) pour le visage donné.
+const dossierIdentite = (visage, extra = {}) => ({
+  nom: 'Awa Ndiaye', naissance: '1990-05-14', adresse: 'Rue 10, villa 25', ville: 'Médina, Dakar',
+  piece_type: 'cni', piece_numero: '1 234 1990 01234', consentement: true,
+  recto: visages.visage(visage, { marge: 1.5 }), verso: image('B'), selfie: visages.visage(visage, { decal: 8 }),
+  profil: visages.visage('f'), tenue: visages.visage(visage, { marge: 0.9 }), ...extra,
+});
+async function identifier(cookie, visage, extra) {
+  const r = await req('POST', '/api/identite', { body: dossierIdentite(visage, extra), headers: { Cookie: cookie } });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  const moi = (await req('GET', '/api/compte/moi', { headers: { Cookie: cookie } })).data;
+  return moi.id;
+}
+
 async function orgConnectee(org) {
   const cree = await req('POST', '/api/admin/organisations', { body: org, headers: A });
   assert.equal(cree.status, 201);
@@ -132,6 +146,9 @@ before(async () => {
     srv.on('exit', (c) => ko(new Error(`serveur arrêté (${c})`)));
   });
   COMPTE = await connecter('77 555 00 01');
+  // Le compte de test publie : identité vérifiée par l'administrateur.
+  const id = await identifier(COMPTE, 'a');
+  assert.equal((await req('POST', `/api/admin/identites/${id}`, { body: { decision: 'verifie' }, headers: A })).status, 200);
 });
 
 after(() => {
@@ -528,11 +545,14 @@ test('comptes : identité vérifiée par SMS, sessions, blocage', async () => {
   assert.equal((await req('GET', '/api/compte/moi', { headers: C })).data.nom, 'Fatou Diop');
   assert.equal((await req('POST', '/api/compte/connexion', { body: { telephone: tel, code: c } })).status, 400, 'code à usage unique');
 
+  // Sans identité vérifiée : pas de publication.
+  const sansId = await req('POST', '/api/avis', { body: avisValide({ type: 'objet', titre: 'Clés de voiture', age: '' }), headers: C });
+  assert.deepEqual([sansId.status, sansId.data.identite], [403, true]);
   // L'auteur gère son avis avec son compte ; les autres non.
-  const a = await creer({ type: 'objet', titre: 'Clés de voiture', age: '' }, { headers: C });
-  assert.ok((await req('GET', '/api/compte/avis', { headers: C })).data.some((x) => x.id === a.id));
-  assert.equal((await req('POST', `/api/avis/${a.id}/resolu`, { body: {}, headers: { Cookie: COMPTE } })).status, 403);
-  assert.equal((await req('POST', `/api/avis/${a.id}/resolu`, { body: {}, headers: C })).status, 200);
+  const a = await creer({ type: 'objet', titre: 'Clés de voiture', age: '' });
+  assert.ok((await req('GET', '/api/compte/avis', { headers: { Cookie: COMPTE } })).data.some((x) => x.id === a.id));
+  assert.equal((await req('POST', `/api/avis/${a.id}/resolu`, { body: {}, headers: C })).status, 403);
+  assert.equal((await req('POST', `/api/avis/${a.id}/resolu`, { body: {}, headers: { Cookie: COMPTE } })).status, 200);
 
   // Compte bloqué (fausse annonce) : session coupée, plus de code SMS.
   const moi = (await req('GET', '/api/compte/moi', { headers: C })).data;
@@ -744,6 +764,87 @@ test('reconnaissance faciale citoyenne : identifiée, stricte, sans fuite', asyn
   const corr = await req('GET', '/api/pro/correspondances-citoyens', { headers: hopital });
   assert.ok(corr.data.some((j) => j.id === perdu.id && j.action === 'recherche_visage_citoyen' && j.acteur.includes('+221775550001')));
   assert.equal((await req('GET', '/api/pro/correspondances-citoyens', { headers: association })).status, 403);
+});
+
+test('identité vérifiée obligatoire pour publier (pièce, selfies, adresse)', async () => {
+  const U = await connecter('77 444 00 02', 'Mamadou Sy');
+  const H = { Cookie: U };
+  const soumettre = (body, headers = H) => req('POST', '/api/identite', { body, headers });
+
+  // Sans identité : consulter oui, publier non ; signaler une personne trouvée reste possible (urgence).
+  const pub = await req('POST', '/api/avis', { body: avisValide({ type: 'objet', age: '', titre: 'Téléphone' }), headers: H });
+  assert.deepEqual([pub.status, pub.data.identite], [403, true]);
+  assert.equal((await req('POST', '/api/avis', { body: avisValide({ statut: 'trouve', titre: 'Enfant seul' }), headers: H })).status, 201);
+  assert.equal((await req('GET', '/api/compte/moi', { headers: H })).data.identite, null);
+
+  assert.equal((await soumettre(dossierIdentite('b'), {})).status, 401);
+  const mineur = await soumettre(dossierIdentite('b', { naissance: '2012-01-01' }));
+  assert.deepEqual([mineur.status, mineur.data.champs], [400, ['naissance']], 'majeurs seulement');
+  assert.deepEqual((await soumettre(dossierIdentite('b', { consentement: false, verso: undefined }))).data.champs, ['consentement', 'verso']);
+  const N = { piece_numero: 'X1234567' };
+  const groupe = await soumettre(dossierIdentite('b', { ...N, selfie: visages.groupe() }));
+  assert.deepEqual([groupe.status, groupe.data.etape], [422, 'selfie']);
+  const fixe = await soumettre(dossierIdentite('b', { ...N, profil: visages.visage('b', { decal: 20 }) }));
+  assert.deepEqual([fixe.status, fixe.data.etape], [422, 'profil'], 'photo imprimée : la tête ne tourne pas');
+  const volee = await soumettre(dossierIdentite('b'));
+  assert.equal(volee.status, 409, 'pièce déjà utilisée par un autre compte');
+
+  // Même visage que le compte de test, autre pièce : accepté en attente, mais signalé au vérificateur.
+  assert.equal((await soumettre(dossierIdentite('a', { piece_numero: 'A0123456', piece_type: 'passeport', verso: undefined }))).status, 201);
+  assert.equal((await soumettre(dossierIdentite('a'))).status, 409, 'pas de nouvel envoi pendant la vérification');
+  const moi = (await req('GET', '/api/compte/moi', { headers: H })).data;
+  assert.equal(moi.identite, 'en_attente');
+  // Fichiers chiffrés sur le disque, jamais servis publiquement.
+  const fichiers = fs.readdirSync(path.join(DATA_DIR, 'identites'));
+  assert.ok(fichiers.length >= 4 && fichiers.every((f) => fs.readFileSync(path.join(DATA_DIR, 'identites', f)).subarray(0, 2).toString('hex') !== 'ffd8'));
+  assert.equal((await fetch(`${BASE}/uploads/${fichiers[0]}`)).status, 404);
+
+  // En attente : l'avis est enregistré mais pas publié.
+  const objet = await req('POST', '/api/avis', { body: avisValide({ type: 'objet', age: '', titre: 'Téléphone Tecno' }), headers: H });
+  assert.deepEqual([objet.status, objet.data.en_attente], [201, true]);
+  assert.equal((await req('GET', `/api/avis/${objet.data.id}`)).status, 404);
+  assert.equal((await req('POST', `/api/admin/avis/${objet.data.id}/valider`, { body: {}, headers: A })).status, 409, 'identité d\'abord');
+
+  // L'administrateur voit les contrôles et les images ; il refuse avec un motif.
+  const file = (await req('GET', '/api/admin/identites', { headers: A })).data;
+  const dossier = file.find((i) => i.user_id === moi.id);
+  assert.equal(dossier.donnees.piece_numero, 'A0123456');
+  assert.ok(dossier.controles.alertes.some((x) => x.includes('Même visage')), JSON.stringify(dossier.controles));
+  assert.ok(dossier.controles.selfie_piece < 0.5, `selfie/pièce ${dossier.controles.selfie_piece}`);
+  const img = await fetch(`${BASE}/api/admin/identites/${moi.id}/images/recto`, { headers: A });
+  assert.equal(img.headers.get('content-type'), 'image/jpeg');
+  assert.equal(Buffer.from(await img.arrayBuffer()).subarray(0, 2).toString('hex'), 'ffd8');
+  assert.equal((await fetch(`${BASE}/api/admin/identites/${moi.id}/images/recto`)).status, 403, "sans clé admin");
+  assert.equal((await req('POST', `/api/admin/identites/${moi.id}`, { body: { decision: 'refuse' }, headers: A })).status, 400, 'motif obligatoire');
+  assert.equal((await req('POST', `/api/admin/identites/${moi.id}`, { body: { decision: 'refuse', motif: 'Visage déjà utilisé' }, headers: A })).status, 200);
+  const refuse = await req('POST', '/api/avis', { body: avisValide({ type: 'objet', age: '', titre: 'Sac' }), headers: H });
+  assert.equal(refuse.status, 403);
+  assert.match(refuse.data.erreur, /Visage déjà utilisé/);
+
+  // Nouvel envoi (son vrai visage) ; disparition déclarée : la Gendarmerie contrôle la pièce puis publie.
+  smsRecus.length = 0;
+  assert.equal((await soumettre(dossierIdentite('b', { piece_numero: '2 345 1985 99999' }))).status, 201);
+  const disp = await req('POST', '/api/avis', { body: avisValide({ titre: 'Aïssatou, 5 ans' }), headers: H });
+  assert.equal(disp.data.en_attente, true);
+  assert.equal((await req('GET', `/api/pro/avis/${disp.data.id}/identite`, { headers: association })).status, 403);
+  const vue = await req('GET', `/api/pro/avis/${disp.data.id}/identite`, { headers: gendarmerie });
+  assert.deepEqual([vue.status, vue.data.statut, vue.data.donnees.adresse], [200, 'en_attente', 'Rue 10, villa 25']);
+  const selfie = await fetch(`${BASE}/api/pro/avis/${disp.data.id}/identite/images/selfie`, { headers: gendarmerie });
+  assert.equal(selfie.headers.get('content-type'), 'image/jpeg');
+  const sansControle = await req('POST', `/api/pro/avis/${disp.data.id}/suivi`, { body: { action: 'verifie' }, headers: gendarmerie });
+  assert.deepEqual([sansControle.status, sansControle.data.identite], [409, true]);
+  const ok = await req('POST', `/api/pro/avis/${disp.data.id}/suivi`, { body: { action: 'verifie', identite: true }, headers: gendarmerie });
+  assert.equal(ok.status, 201);
+  assert.equal((await req('GET', '/api/compte/moi', { headers: H })).data.identite, 'verifie');
+  assert.equal((await req('GET', '/api/compte/moi', { headers: H })).data.nom, 'Awa Ndiaye', 'nom de la pièce');
+  assert.equal((await req('GET', `/api/avis/${disp.data.id}`)).status, 200, 'disparition publiée');
+  assert.equal((await req('GET', `/api/avis/${objet.data.id}`)).status, 200, 'avis en attente publiés avec l\'identité');
+  await attendre(200);
+  assert.ok(smsRecus.some((l) => l.includes('identite est verifiee')), 'prévenu par SMS');
+  const j = (await req('GET', '/api/admin/journal', { headers: A })).data.map((x) => x.action);
+  for (const action of ['identite_soumise', 'piece_deja_utilisee', 'identite_refusee', 'consultation_identite', 'image_identite', 'identite_verifiee']) {
+    assert.ok(j.includes(action), action);
+  }
 });
 
 test('limite anti-spam des publications', async () => {

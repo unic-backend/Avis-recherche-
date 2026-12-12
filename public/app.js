@@ -613,6 +613,7 @@ async function vueFormulaire() {
       blocConnexion(() => vueFormulaire())));
     return;
   }
+  if (!org && !['en_attente', 'verifie'].includes(compte.identite)) return allerIdentite();
 
   let photoData = null;
   const today = new Date().toISOString().slice(0, 10);
@@ -652,7 +653,9 @@ async function vueFormulaire() {
   const photoAide = document.createTextNode('');
   const bandeau = org
     ? h('p', { class: 'org-badge' }, `${ORGS[org.type][0]} Publié au nom de ${org.nom} `, h('span', { class: 'check' }, '✓ officiel'))
-    : h('p', { class: 'compte-ligne' }, `📱 Identité vérifiée : ${compte.nom} (${compte.telephone})`);
+    : compte.identite === 'verifie'
+      ? h('p', { class: 'compte-ligne' }, `🪪 Identité vérifiée : ${compte.nom} (${compte.telephone})`)
+      : h('p', { class: 'notice attente' }, '⏳ Votre identité est en cours de vérification : vos avis seront publiés dès qu\'elle sera validée.');
 
   const photoInput = h('input', {
     name: 'photo', type: 'file', accept: 'image/*',
@@ -767,6 +770,7 @@ async function vueFormulaire() {
         { prive: r.prive, attente: r.en_attente, type: data.type, statut: data.statut, miniature: photoData?.miniature });
     } catch (err) {
       if (err.data?.connexion) { compteP = null; return vueFormulaire(); }
+      if (err.data?.identite) { compteP = null; toast(err.message, 'error'); return allerIdentite(); }
       (err.data?.champs || []).map((n) => (n === 'position' ? 'ville' : n))
         .forEach((n) => form.elements[n]?.setAttribute('aria-invalid', 'true'));
       toast(err.message, 'error');
@@ -837,6 +841,7 @@ async function vueMesAvis() {
   const compte = await monCompte();
   if (compte) {
     page.append(h('p', { class: 'compte-ligne' }, `📱 ${compte.nom} · ${compte.telephone} · `,
+      h('a', { href: '#/identite' }, { verifie: '🪪 Identité vérifiée', en_attente: '⏳ Identité en vérification', refuse: '⚠️ Identité refusée' }[compte.identite] || '🪪 Vérifier mon identité'), ' · ',
       h('button', { class: 'link', onclick: async () => {
         await api('/api/compte/deconnexion', { method: 'POST' }).catch(() => {});
         compteP = null;
@@ -940,6 +945,146 @@ function vueVerifier() {
     h('h1', {}, '🔎 Vérifier avant d\'acheter'),
     h('p', { class: 'lead' }, 'Moto, voiture, téléphone d\'occasion : vérifiez en un instant qu\'il n\'a pas été déclaré volé.'),
     form, resultat));
+}
+
+// ---------- Vérification d'identité (obligatoire pour publier) ----------
+const PIECES = { cni: 'Carte d\'identité CEDEAO', passeport: 'Passeport', permis: 'Permis de conduire', sejour: 'Carte de séjour ou consulaire' };
+const IMAGES_IDENTITE = {
+  recto: ['🪪', 'Pièce : recto', 'Posée à plat, en entier, sans reflet.'],
+  verso: ['🔄', 'Pièce : verso', 'Le dos de la pièce.'],
+  selfie: ['🙂', 'Selfie de face', 'Visage bien de face, à la lumière, seul sur la photo.'],
+  profil: ['↪️', 'Selfie tête tournée', 'Tournez la tête sur le côté, comme pour regarder votre épaule.'],
+  tenue: ['🤳', 'Selfie avec la pièce', 'Tenez la pièce à côté de votre visage, photo de la pièce visible.'],
+};
+const ageDe = (d) => Math.floor((Date.now() - Date.parse(d)) / (365.25 * 864e5));
+
+// Emplacement photo (appareil photo du téléphone) avec aperçu.
+function slotPhoto(cle, capture) {
+  const [icone, titre, aide] = IMAGES_IDENTITE[cle];
+  let valeur = null;
+  const vide = () => h('span', { class: 'slot-vide', 'data-icone': icone }, titre);
+  const input = h('input', { type: 'file', accept: 'image/*', capture, class: 'visually-hidden', 'aria-label': titre });
+  const label = h('label', { class: `visage-slot${['recto', 'verso'].includes(cle) ? ' paysage' : ''}` }, vide(), input);
+  input.addEventListener('change', async () => {
+    const f = input.files[0];
+    input.value = '';
+    if (!f) return;
+    try {
+      valeur = (await compresserPhoto(f)).photo;
+      label.firstChild.replaceWith(h('img', { src: valeur, alt: titre }));
+      label.classList.remove('a-refaire');
+    } catch { toast('Image illisible. Reprenez la photo.', 'error'); }
+  });
+  const el = h('div', { class: 'slot-bloc' }, label, h('small', { class: 'help' }, aide));
+  return { el, valeur: () => valeur, refaire: () => { valeur = null; label.firstChild.replaceWith(vide()); label.classList.add('a-refaire'); } };
+}
+
+// Dossier d'identité pour la personne qui vérifie (admin ou autorité). srcImage(cle) → URL ou promesse d'URL.
+function blocIdentite(i, srcImage) {
+  const d = i.donnees, c = i.controles;
+  const images = h('div', { class: 'identite-images' }, i.images.map((cle) => {
+    const img = h('img', { alt: IMAGES_IDENTITE[cle][1] });
+    Promise.resolve(srcImage(cle)).then((u) => { img.src = u; }).catch(() => {});
+    return h('figure', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); if (img.src) open(img.src); } }, img), h('figcaption', {}, IMAGES_IDENTITE[cle][1]));
+  }));
+  const faits = [
+    ['Nom (pièce)', d.nom], ['Né(e) le', `${dateFr(d.naissance)} (${ageDe(d.naissance)} ans)`], ['Adresse', `${d.adresse}, ${d.ville}`],
+    ['Pièce', `${PIECES[d.piece_type]} n° ${d.piece_numero}`], ['Téléphone vérifié', d.telephone], ['Envoyé le', `${dateFr(i.soumis_le)} · IP ${d.ip}`],
+  ];
+  return h('div', { class: 'identite' },
+    images,
+    h('dl', { class: 'facts' }, faits.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
+    h('div', { class: `notice ${c.alertes.length ? 'danger' : 'ok'}` },
+      h('strong', {}, c.alertes.length ? 'Points à contrôler' : '✓ Contrôles automatiques sans alerte'),
+      c.alertes.length ? h('ul', {}, c.alertes.map((x) => h('li', {}, x))) : null,
+      h('p', { class: 'help' }, `Distances de visage (0 = identique, ≥ 0,6 = personnes différentes) : selfie/pièce ${c.selfie_piece ?? '—'} · `
+        + `selfie/tête tournée ${c.selfie_profil ?? '—'} · selfie/photo avec la pièce ${c.selfie_tenue ?? '—'}. Un indice, pas une preuve : regardez les photos.`)));
+}
+
+// L'adresse affichée suit la vue : le lien « Publier un avis » fonctionne ensuite.
+function allerIdentite() {
+  history.replaceState(null, '', '#/identite');
+  return vueIdentite();
+}
+
+async function vueIdentite() {
+  setTitle('Vérifier mon identité');
+  const page = h('div', { class: 'container narrow' },
+    h('a', { href: '#/', class: 'back' }, '← Retour'),
+    h('h1', {}, '🪪 Vérifier mon identité'),
+    h('p', { class: 'lead' }, 'Obligatoire pour publier un avis. Une seule fois, gratuit, environ 3 minutes.'),
+    h('p', { class: 'help' }, 'Pourquoi ? Pour qu\'aucune personne mal intentionnée ne publie un faux avis afin de récupérer un enfant. '
+      + 'Vos documents sont chiffrés ; seuls l\'équipe de vérification et, pour une disparition, la Police ou la Gendarmerie peuvent les voir.'));
+  $main.replaceChildren(page);
+  const compte = await monCompte();
+  if (!compte) return page.append(blocConnexion(() => vueIdentite()));
+  if (compte.identite === 'verifie') {
+    return page.append(h('div', { class: 'notice ok' }, h('strong', {}, `✅ Identité vérifiée : ${compte.nom}`),
+      h('p', {}, h('a', { class: 'btn btn-primary', href: '#/nouveau' }, 'Publier un avis'))));
+  }
+  if (compte.identite === 'en_attente') {
+    return page.append(h('div', { class: 'notice attente' }, h('strong', {}, '⏳ Vérification en cours (24 h au plus)'),
+      h('p', {}, 'Vous pouvez déjà publier : vos avis seront mis en ligne dès la validation. Disparition urgente ? Appelez le 17 : la police peut publier immédiatement.'),
+      h('p', {}, h('a', { class: 'btn btn-primary', href: '#/nouveau' }, 'Préparer un avis'))));
+  }
+  if (compte.identite === 'refuse') {
+    page.append(h('div', { class: 'notice danger' }, h('strong', {}, 'Vérification refusée'), h('p', {}, `Motif : ${compte.identite_motif}. Vous pouvez recommencer.`)));
+  }
+  page.append(h('p', { class: 'help' }, 'Vous avez trouvé un enfant ou une personne égarée ? Pas besoin de vérification : ', h('a', { href: '#/visage' }, 'signalez-la ici'), '.'));
+
+  const max18 = new Date(Date.now() - 18 * 365.25 * 864e5).toISOString().slice(0, 10);
+  const type = h('select', { name: 'piece_type', required: true }, Object.entries(PIECES).map(([v, t]) => h('option', { value: v }, t)));
+  const slots = Object.fromEntries(Object.keys(IMAGES_IDENTITE).map((cle) => [cle, slotPhoto(cle, ['recto', 'verso'].includes(cle) ? 'environment' : 'user')]));
+  const majVerso = () => { slots.verso.el.hidden = type.value === 'passeport'; };
+  type.addEventListener('change', majVerso);
+  majVerso();
+  const consent = h('input', { type: 'checkbox', name: 'consentement', required: true });
+  const envoyer = h('button', { class: 'btn btn-primary block', type: 'submit' }, 'Envoyer pour vérification');
+  const form = h('form', { class: 'form', novalidate: true },
+    h('h2', { class: 'section-title' }, '1. Vos informations'),
+    champ('Prénom et nom (comme sur la pièce)', h('input', { name: 'nom', required: true, minlength: 5, maxlength: 80, autocomplete: 'name', value: compte.nom })),
+    champ('Date de naissance', h('input', { name: 'naissance', type: 'date', required: true, max: max18 }), 'Il faut être majeur.'),
+    champ('Adresse', h('input', { name: 'adresse', required: true, minlength: 5, maxlength: 200, autocomplete: 'street-address', placeholder: 'Ex. : Rue 10, villa 25' })),
+    champ('Quartier et ville', h('input', { name: 'ville', required: true, minlength: 2, maxlength: 80, placeholder: 'Ex. : Médina, Dakar' })),
+    champ('Type de pièce', type),
+    champ('Numéro de la pièce', h('input', { name: 'piece_numero', required: true, minlength: 5, maxlength: 40, autocapitalize: 'characters', autocomplete: 'off' })),
+    h('h2', { class: 'section-title' }, '2. Votre pièce d\'identité'),
+    h('div', { class: 'visage-slots' }, slots.recto.el, slots.verso.el),
+    h('h2', { class: 'section-title' }, '3. Votre visage'),
+    h('p', { class: 'help' }, 'Trois photos prises maintenant, par vous. Elles prouvent que vous êtes une vraie personne et la titulaire de la pièce.'),
+    h('div', { class: 'visage-slots trois' }, slots.selfie.el, slots.profil.el, slots.tenue.el),
+    h('label', { class: 'consent' }, consent, h('span', {},
+      'J\'accepte que ces données soient conservées chiffrées comme garantie et transmises aux autorités en cas d\'enquête. '
+      + 'Une fausse déclaration ou un faux avis expose à des poursuites.')),
+    envoyer);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    form.querySelectorAll('[aria-invalid]').forEach((x) => x.removeAttribute('aria-invalid'));
+    const data = Object.fromEntries(['nom', 'naissance', 'adresse', 'ville', 'piece_type', 'piece_numero'].map((n) => [n, form.elements[n].value]));
+    const requis = Object.keys(slots).filter((cle) => !(cle === 'verso' && type.value === 'passeport'));
+    const manquante = requis.find((cle) => !slots[cle].valeur());
+    if (manquante) return toast(`Photo manquante : ${IMAGES_IDENTITE[manquante][1]}.`, 'error');
+    if (!consent.checked) return toast('Cochez la case d\'accord pour continuer.', 'error');
+    for (const cle of requis) data[cle] = slots[cle].valeur();
+    data.consentement = true;
+    envoyer.disabled = true;
+    envoyer.textContent = 'Contrôle des photos… (quelques secondes)';
+    try {
+      await api('/api/identite', { method: 'POST', body: JSON.stringify(data) });
+      compteP = null;
+      toast('Dossier envoyé. Vous serez prévenu par SMS.', 'success');
+      vueIdentite();
+    } catch (err) {
+      if (err.data?.connexion) { compteP = null; return vueIdentite(); }
+      if (err.data?.etape) slots[err.data.etape]?.refaire();
+      (err.data?.champs || []).forEach((n) => (slots[n] ? slots[n].refaire() : form.elements[n]?.setAttribute('aria-invalid', 'true')));
+      toast(err.message, 'error');
+    } finally {
+      envoyer.disabled = false;
+      envoyer.textContent = 'Envoyer pour vérification';
+    }
+  });
+  page.append(form);
 }
 
 // ---------- Vue : j'ai trouvé une personne (recherche par visage, citoyens identifiés) ----------
@@ -1306,6 +1451,29 @@ async function vueAdmin() {
     h('p', { class: 'help' }, 'Signalements confidentiels comparés aux avis de disparition (sexe, âge, taille, lieu, dates).'),
     blocRapprochements('/api/admin/rapprochements', { 'X-Admin': cle }, vueAdmin));
 
+  // Identités à vérifier : images chargées avec la clé admin (jamais d'URL publique).
+  const identites = h('div', { class: 'admin-list' }, h('div', { class: 'card skeleton' }));
+  page.append(h('h2', { class: 'section-title' }, '🪪 Identités à vérifier'),
+    h('p', { class: 'help' }, 'Comparez le selfie, la pièce et la photo avec la pièce. Vérifiez nom, âge et adresse. En cas de doute, refusez : un faux compte peut servir à enlever un enfant.'),
+    identites);
+  const imageAdmin = (id) => (cleImg) => fetch(`/api/admin/identites/${id}/images/${cleImg}`, { headers: { 'X-Admin': cle } })
+    .then((r) => (r.ok ? r.blob() : Promise.reject())).then((b) => URL.createObjectURL(b));
+  api('/api/admin/identites', opts('GET')).then((liste) => identites.replaceChildren(...(liste.length
+    ? liste.map((i) => h('article', { class: 'card identite-carte' },
+      blocIdentite(i, imageAdmin(i.user_id)),
+      i.avis_en_attente > 0 && h('p', { class: 'meta' }, `${i.avis_en_attente} avis en attente de cette identité.`),
+      h('div', { class: 'actions' },
+        bouton('✅ Identité vérifiée', 'btn-success', async () => {
+          if (!confirm(`Confirmer l'identité de ${i.donnees.nom} ? Ses avis en attente seront publiés (sauf disparitions : Police).`)) return;
+          await api(`/api/admin/identites/${i.user_id}`, opts('POST', { decision: 'verifie' })); toast('Identité vérifiée.', 'success'); vueAdmin();
+        }),
+        bouton('🚫 Refuser', 'btn-danger', async () => {
+          const motif = prompt('Motif du refus (envoyé par SMS) :');
+          if (!motif || !motif.trim()) return;
+          await api(`/api/admin/identites/${i.user_id}`, opts('POST', { decision: 'refuse', motif: motif.trim() })); toast('Identité refusée.'); vueAdmin();
+        }))))
+    : [h('p', { class: 'empty' }, 'Aucune identité en attente. 🎉')]))).catch((e) => identites.replaceChildren(h('p', { class: 'help' }, e.message)));
+
   // Nouveaux avis à vérifier
   const nouveaux = h('div', { class: 'admin-list' }, h('div', { class: 'card skeleton' }));
   page.append(h('h2', { class: 'section-title' }, 'Nouveaux avis à vérifier'),
@@ -1453,8 +1621,8 @@ async function vuePro() {
 
   const verificateur = ORG_VERIFICATEURS.includes(org.type);
   const sensibleOrg = ORG_SENSIBLES.includes(org.type);
-  async function suivi(a, action, message) {
-    const r = await api(`/api/pro/avis/${a.id}/suivi`, { method: 'POST', body: JSON.stringify({ action, message }) });
+  async function suivi(a, action, message, extra = {}) {
+    const r = await api(`/api/pro/avis/${a.id}/suivi`, { method: 'POST', body: JSON.stringify({ action, message, ...extra }) });
     toast(r.alertes ? `Enregistré · ${r.alertes} alerte(s) envoyée(s).` : 'Suivi enregistré.', 'success');
     charger();
   }
@@ -1471,15 +1639,31 @@ async function vuePro() {
       try { await suivi(a, action.value, message.value); } catch (err) { toast(err.message, 'error'); }
     });
     // Disparition déclarée par un citoyen : rien n'est public avant vérification par une autorité.
+    const publier = (identite) => h('button', { class: 'btn btn-success small', onclick: async (e) => {
+      if (!confirm('Vous avez vérifié l\'identité du déclarant et son lien avec la personne ?\n\nL\'avis sera publié et les alertes envoyées.')) return;
+      e.currentTarget.disabled = true;
+      try { await suivi(a, 'verifie', 'Identité du déclarant vérifiée par les autorités.', identite ? { identite: true } : {}); }
+      catch (err) { e.currentTarget.disabled = false; toast(err.message, 'error'); }
+    } }, identite ? '✅ Identité contrôlée : publier' : '✅ Vérifié : publier');
+    // Dossier d'identité du déclarant (pièce, selfies, adresse) : consultation journalisée.
+    const dossier = h('div', { class: 'identite-panneau' });
+    const voirDossier = h('button', { class: 'btn btn-ghost small', onclick: async () => {
+      voirDossier.disabled = true;
+      try {
+        const i = await api(`/api/pro/avis/${a.id}/identite`);
+        dossier.replaceChildren(blocIdentite(i, (cle) => `/api/pro/avis/${a.id}/identite/images/${cle}`),
+          i.statut === 'en_attente' && h('div', { class: 'actions' }, publier(true)));
+      } catch (err) { voirDossier.disabled = false; toast(err.message, 'error'); }
+    } }, '🪪 Voir la pièce d\'identité du déclarant');
+    const sansIdentite = a.user_id && !['en_attente', 'verifie'].includes(a.identite_statut);
     const verification = enAttente && verificateur && h('div', { class: 'notice attente' },
       h('strong', {}, '⏳ Disparition à vérifier avant publication'),
-      h('p', {}, 'Appelez le déclarant, vérifiez son identité et son lien avec la personne (pièce d\'identité, livret de famille). En cas de doute, ne publiez pas : un faux avis peut servir à retrouver un enfant pour lui nuire.'),
+      h('p', {}, 'Contrôlez la pièce d\'identité et les selfies du déclarant, appelez-le, vérifiez son lien avec la personne (livret de famille). En cas de doute, ne publiez pas : un faux avis peut servir à retrouver un enfant pour lui nuire.'),
+      sansIdentite && h('p', { class: 'meta warn' }, '⚠️ Déclarant sans identité vérifiée : publication impossible.'),
+      dossier,
       h('div', { class: 'actions' },
-        h('button', { class: 'btn btn-success small', onclick: async (e) => {
-          if (!confirm('Vous avez vérifié l\'identité du déclarant et son lien avec la personne ?\n\nL\'avis sera publié et les alertes envoyées.')) return;
-          e.currentTarget.disabled = true;
-          try { await suivi(a, 'verifie', 'Identité du déclarant vérifiée par les autorités.'); } catch (err) { e.currentTarget.disabled = false; toast(err.message, 'error'); }
-        } }, '✅ Vérifié : publier'),
+        a.user_id && !sansIdentite && voirDossier,
+        (!a.user_id || a.identite_statut === 'verifie') && publier(false),
         h('button', { class: 'btn btn-danger small', onclick: async () => {
           const motif = prompt('Motif (faux avis, déclarant non joignable, pas de lien…) :');
           if (!motif || !motif.trim()) return;
@@ -1644,6 +1828,7 @@ function router() {
   else if (route === 'photo') vuePhoto();
   else if (route === 'verifier') vueVerifier();
   else if (route === 'visage') vueVisage();
+  else if (route === 'identite') vueIdentite();
   else vueListe();
   focusMain();
 }

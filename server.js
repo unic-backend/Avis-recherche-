@@ -198,6 +198,34 @@ db.exec(`
   );
 `);
 
+// Vérification d'identité des comptes qui publient (garantie contre les faux avis).
+db.exec(`
+  CREATE TABLE IF NOT EXISTS identites (
+    user_id INTEGER PRIMARY KEY REFERENCES utilisateurs(id) ON DELETE CASCADE,
+    statut TEXT NOT NULL CHECK (statut IN ('en_attente', 'verifie', 'refuse')),
+    donnees BLOB NOT NULL,          -- chiffré : nom, naissance, adresse, pièce, IP…
+    piece_hash TEXT NOT NULL UNIQUE, -- une pièce d'identité = un seul compte
+    fichiers TEXT NOT NULL,         -- noms des images chiffrées
+    controles TEXT NOT NULL,        -- résultats des contrôles automatiques
+    motif TEXT,
+    soumis_le TEXT NOT NULL DEFAULT (datetime('now')),
+    decide_le TEXT,
+    decide_par TEXT
+  );
+  -- Dossiers refusés puis remplacés : conservés comme preuve (usurpation, faux documents).
+  CREATE TABLE IF NOT EXISTS identites_archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    statut TEXT NOT NULL, donnees BLOB NOT NULL, fichiers TEXT NOT NULL, controles TEXT NOT NULL,
+    motif TEXT, soumis_le TEXT, decide_le TEXT, decide_par TEXT,
+    archive_le TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS visages_comptes (
+    user_id INTEGER PRIMARY KEY REFERENCES utilisateurs(id) ON DELETE CASCADE,
+    descripteur BLOB NOT NULL
+  );
+`);
+
 // Migrations : colonnes ajoutées après la première version.
 const colonnes = new Set(db.prepare('PRAGMA table_info(avis)').all().map((c) => c.name));
 for (const [nom, def] of [['protege', 'INTEGER NOT NULL DEFAULT 0'], ['lat', 'REAL'], ['lng', 'REAL'],
@@ -237,14 +265,34 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_avis_resolu_date ON avis (resolu, cree_l
   CREATE INDEX IF NOT EXISTS idx_avis_serie ON avis (serie_norm);
   CREATE INDEX IF NOT EXISTS idx_avis_user ON avis (user_id);`);
 
-// Secret serveur (codes SMS) : variable d'environnement, sinon généré une fois et conservé.
-const SECRET = process.env.SECRET || (() => {
-  const fichier = path.join(DATA_DIR, 'secret.key');
+// Clé conservée dans DATA_DIR (générée une fois) quand elle n'est pas fournie par l'environnement.
+function cleLocale(nom) {
+  const fichier = path.join(DATA_DIR, nom);
   if (fs.existsSync(fichier)) return fs.readFileSync(fichier, 'utf8');
   const s = crypto.randomBytes(32).toString('hex');
   fs.writeFileSync(fichier, s, { mode: 0o600 });
   return s;
-})();
+}
+
+// Secret serveur (codes SMS, empreintes des numéros de pièce).
+const SECRET = process.env.SECRET || cleLocale('secret.key');
+
+// Pièces d'identité et selfies : chiffrés (AES-256-GCM) sur le disque et dans la base.
+// En production, fournir IDENTITE_KEY par l'environnement et la sauvegarder à part des données.
+const CLE_IDENTITES = crypto.createHash('sha256').update(process.env.IDENTITE_KEY || cleLocale('identite.key')).digest();
+const IDENTITES_DIR = path.join(DATA_DIR, 'identites');
+fs.mkdirSync(IDENTITES_DIR, { recursive: true, mode: 0o700 });
+function chiffrer(buf) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', CLE_IDENTITES, iv);
+  const data = Buffer.concat([c.update(buf), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), data]);
+}
+function dechiffrer(buf) {
+  const d = crypto.createDecipheriv('aes-256-gcm', CLE_IDENTITES, buf.subarray(0, 12));
+  d.setAuthTag(buf.subarray(12, 28));
+  return Buffer.concat([d.update(buf.subarray(28)), d.final()]);
+}
 
 // Clés VAPID (notifications push) : variables d'environnement, sinon générées une fois et conservées.
 const VAPID = (() => {
@@ -281,7 +329,8 @@ const ALL_COLS = PUBLIC_COLS.replace('CASE WHEN contact_public = 1 THEN contact_
   .replace("CASE WHEN numero_serie IS NOT NULL THEN '•••' || substr(numero_serie, -4) END AS numero_serie", 'numero_serie')
   + `, (${PRIVE}) AS prive, verifie, a_confirmer, visage, reference_plainte, lien, user_id,
   (SELECT u.nom FROM utilisateurs u WHERE u.id = avis.user_id) AS compte_nom,
-  (SELECT u.telephone FROM utilisateurs u WHERE u.id = avis.user_id) AS compte_tel`;
+  (SELECT u.telephone FROM utilisateurs u WHERE u.id = avis.user_id) AS compte_tel,
+  (SELECT i.statut FROM identites i WHERE i.user_id = avis.user_id) AS identite_statut`;
 if (ALL_COLS.includes('CASE WHEN')) throw new Error('ALL_COLS : colonne masquée oubliée.');
 
 const stmt = {
@@ -702,7 +751,9 @@ app.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
 });
-app.use('/api', express.json({ limit: '5mb' }));
+const json = express.json({ limit: '5mb' });
+const jsonIdentite = express.json({ limit: '12mb' }); // pièce + selfies : 5 photos
+app.use('/api', (req, res, next) => (req.path === '/identite' ? next() : json(req, res, next)));
 
 // ---------- Session des organisations partenaires ----------
 function lireCookie(req, nom) {
@@ -720,6 +771,9 @@ app.use('/api', (req, res, next) => {
   req.user = c ? stmtSessionCompte.get(sha256(c).toString('hex')) || null : null;
   next();
 });
+// Gros envoi accepté seulement d'un compte connecté (pas de 12 Mo anonymes).
+app.use('/api/identite', (req, res, next) => (req.user ? jsonIdentite(req, res, next)
+  : res.status(401).json({ erreur: 'Connexion requise.', connexion: true })));
 
 // ---------- Comptes citoyens : identité vérifiée par SMS ----------
 // Au Sénégal, chaque carte SIM est enregistrée avec une pièce d'identité : un numéro vérifié rattache
@@ -730,7 +784,11 @@ const quotaCodesParTelJour = quota(10, 24 * 60 * 60 * 1000);
 const quotaSmsJour = quota(Number(process.env.SMS_MAX_JOUR) || 3000, 24 * 60 * 60 * 1000);
 // Indicatifs acceptés (anti-fraude aux SMS internationaux surtaxés). Par défaut : Sénégal.
 const INDICATIFS_SMS = (process.env.SMS_INDICATIFS || '+221').split(',').map((x) => x.trim()).filter(Boolean);
-const comptePublic = (u) => ({ id: u.id, nom: u.nom, telephone: u.telephone });
+const stmtIdentite = db.prepare('SELECT statut, motif FROM identites WHERE user_id = ?');
+const comptePublic = (u) => {
+  const i = stmtIdentite.get(u.id);
+  return { id: u.id, nom: u.nom, telephone: u.telephone, identite: i?.statut || null, identite_motif: i?.statut === 'refuse' ? i.motif : null };
+};
 
 app.post('/api/compte/code', limiteur(10, 60 * 60 * 1000), async (req, res) => {
   const tel = normaliserTel(req.body?.telephone);
@@ -804,6 +862,153 @@ app.get('/api/verifier', limiteur(30, 60 * 60 * 1000), (req, res) => {
   if (n.length < 5 || n.length > 30) return res.status(400).json({ erreur: 'Saisissez la plaque, le numéro de châssis ou l\'IMEI en entier.' });
   res.json(db.prepare(`SELECT avis.id, type, statut, titre, ville, date_evenement, immatriculation FROM avis
     WHERE ${VISIBLE} AND resolu = 0 AND statut IN ('vole', 'perdu') AND (immat_norm = ? OR serie_norm = ?) LIMIT 5`).all(n, n));
+});
+
+// ---------- Vérification d'identité (obligatoire pour publier) ----------
+// Empêche qu'une personne mal intentionnée publie un faux avis pour récupérer un enfant.
+// Pièce d'identité (recto, verso), selfie de face, selfie tête tournée (pas une simple photo imprimée),
+// selfie en tenant la pièce, adresse. Contrôles automatiques + décision humaine (admin ou autorité).
+const PIECES = { cni: 'Carte d\'identité CEDEAO', passeport: 'Passeport', permis: 'Permis de conduire', sejour: 'Carte de séjour ou consulaire' };
+const PIECES_RECTO_VERSO = ['cni', 'permis', 'sejour'];
+const IMAGES_IDENTITE = ['recto', 'verso', 'selfie', 'profil', 'tenue'];
+const quotaIdentite = quota(5, 24 * 60 * 60 * 1000);
+const stmtIdentiteComplete = db.prepare('SELECT * FROM identites WHERE user_id = ?');
+const arrondi = (x) => (x == null ? null : Math.round(x * 100) / 100);
+
+function lireIdentite(userId) {
+  const r = stmtIdentiteComplete.get(userId);
+  if (!r) return null;
+  return { user_id: r.user_id, statut: r.statut, motif: r.motif, soumis_le: r.soumis_le, decide_le: r.decide_le, decide_par: r.decide_par,
+    donnees: JSON.parse(dechiffrer(r.donnees).toString('utf8')), controles: JSON.parse(r.controles),
+    images: Object.keys(JSON.parse(r.fichiers)) };
+}
+
+function imageIdentite(userId, cle) {
+  const r = stmtIdentiteComplete.get(userId);
+  const nom = r && IMAGES_IDENTITE.includes(cle) ? JSON.parse(r.fichiers)[cle] : null;
+  return nom ? dechiffrer(fs.readFileSync(path.join(IDENTITES_DIR, nom))) : null;
+}
+
+// Identité validée : les avis du compte en attente sont publiés (les disparitions restent soumises à la Police).
+function deciderIdentite(req, userId, verifie, motif = null) {
+  const r = stmtIdentiteComplete.get(userId);
+  if (!r) return 'Identité introuvable.';
+  if (r.statut !== 'en_attente') return 'Cette identité a déjà été traitée.';
+  db.prepare(`UPDATE identites SET statut = ?, motif = ?, decide_le = datetime('now'), decide_par = ? WHERE user_id = ?`)
+    .run(verifie ? 'verifie' : 'refuse', motif, acteur(req), userId);
+  journal(req, verifie ? 'identite_verifiee' : 'identite_refusee', null, `compte:${userId}${motif ? ` · ${motif}` : ''}`);
+  const u = db.prepare('SELECT telephone FROM utilisateurs WHERE id = ?').get(userId);
+  if (verifie) {
+    const { nom } = JSON.parse(dechiffrer(r.donnees).toString('utf8'));
+    db.prepare('UPDATE utilisateurs SET nom = ? WHERE id = ?').run(nom, userId);
+    const attente = db.prepare(`SELECT id FROM avis WHERE user_id = ? AND verifie = 0 AND masque = 0 AND resolu = 0
+      AND NOT (type = 'personne' AND statut = 'perdu')`).all(userId);
+    for (const { id } of attente) {
+      db.prepare('UPDATE avis SET verifie = 1 WHERE id = ?').run(id);
+      lancerDiffusion(stmt.avisComplet.get(id), null);
+    }
+  }
+  sms.envoyerSms(u.telephone, verifie
+    ? 'Avis de recherche : votre identite est verifiee. Vous pouvez publier vos avis.'
+    : `Avis de recherche : verification d'identite refusee (${motif}). Vous pouvez recommencer sur le site.`).catch((e) => console.error('sms', e.message));
+  return null;
+}
+
+app.post('/api/identite', limiteur(30, 24 * 60 * 60 * 1000), async (req, res) => {
+  if (!req.user) return res.status(401).json({ erreur: 'Connexion requise.', connexion: true });
+  const avant = stmtIdentiteComplete.get(req.user.id);
+  if (avant?.statut === 'verifie') return res.status(409).json({ erreur: 'Votre identité est déjà vérifiée.' });
+  if (avant?.statut === 'en_attente') return res.status(409).json({ erreur: 'Votre vérification est en cours.' });
+  const b = req.body || {};
+  const naissance = /^\d{4}-\d{2}-\d{2}$/.test(b.naissance) && !isNaN(Date.parse(b.naissance)) ? b.naissance : null;
+  const age = naissance && (Date.now() - Date.parse(naissance)) / (365.25 * 864e5);
+  const nom = texte(b.nom, { min: 5, max: 80 });
+  const numero = normaliserNumero(b.piece_numero);
+  const champs = {
+    nom: nom && /\S+\s+\S+/.test(nom) ? nom : undefined,
+    naissance: age >= 18 && age <= 110 ? naissance : undefined,
+    adresse: texte(b.adresse, { min: 5, max: 200 }) || undefined,
+    ville: texte(b.ville, { min: 2, max: 80 }) || undefined,
+    piece_type: PIECES[b.piece_type] ? b.piece_type : undefined,
+    piece_numero: numero.length >= 5 && numero.length <= 25 ? String(b.piece_numero).trim().toUpperCase() : undefined,
+    consentement: b.consentement === true ? true : undefined,
+  };
+  const invalides = Object.entries(champs).filter(([, v]) => v === undefined).map(([k]) => k);
+  if (age != null && age < 18) {
+    return res.status(400).json({ erreur: 'Il faut être majeur (18 ans) pour publier un avis. Demandez à un parent ou appelez le 116.', champs: ['naissance'] });
+  }
+  const images = {};
+  for (const cle of IMAGES_IDENTITE) {
+    if (!b[cle] && (cle === 'verso' && !PIECES_RECTO_VERSO.includes(b.piece_type))) continue;
+    images[cle] = decoderJpeg(b[cle], MAX_PHOTO_BYTES);
+    if (!images[cle]) invalides.push(cle);
+  }
+  if (invalides.length) return res.status(400).json({ erreur: 'Informations ou photos manquantes.', champs: invalides });
+  if (!quotaIdentite(req.user.id)) return res.status(429).json({ erreur: 'Trop d\'essais aujourd\'hui. Réessayez demain.' });
+
+  // Une pièce = un compte : une même pièce sur deux comptes trahit une usurpation.
+  const pieceHash = hmac(`piece:${champs.piece_type}:${numero}`);
+  const autre = db.prepare('SELECT user_id FROM identites WHERE piece_hash = ? AND user_id != ?').get(pieceHash, req.user.id);
+  if (autre) {
+    journal(req, 'piece_deja_utilisee', null, `compte:${autre.user_id}`);
+    return res.status(409).json({ erreur: 'Cette pièce d\'identité est déjà utilisée par un autre compte. Contactez l\'équipe de la plateforme.' });
+  }
+
+  // Contrôles automatiques. Bloquants : ce que la personne peut corriger en reprenant la photo.
+  const refus = (etape, erreur) => res.status(422).json({ erreur, etape });
+  let selfie, piece, profil, tenue;
+  try {
+    selfie = await vision.visage(images.selfie, { exigence: 'stricte' });
+    if (selfie.qualite !== 'ok') return refus('selfie', `Selfie : ${CONSEILS_PHOTO[selfie.qualite]}`);
+    [piece] = await vision.visages(images.recto);
+    if (!piece?.descripteur) return refus('recto', 'Photo de la pièce : visage illisible. Photographiez la pièce à plat, en entier, sans reflet.');
+    [profil] = await vision.visages(images.profil);
+    // Une photo imprimée ne tourne pas la tête : on exige un vrai changement d'angle.
+    if (!profil || Math.abs(profil.lacet) < 0.25 || Math.abs(profil.lacet) - Math.abs(selfie.lacet) < 0.12) {
+      return refus('profil', 'Photo tête tournée : tournez davantage la tête sur le côté (comme pour regarder votre épaule), visage toujours dans le cadre.');
+    }
+    tenue = await vision.visages(images.tenue);
+    if (!tenue.length) return refus('tenue', 'Photo avec la pièce : votre visage n\'est pas visible. Tenez la pièce à côté de votre visage.');
+  } catch { return res.status(400).json({ erreur: 'Photo illisible.' }); }
+
+  // Non bloquants : signalés à la personne qui vérifie, qui décide.
+  const dist = (a, b2) => (a && b2 ? arrondi(vision.distanceVisage(a, b2)) : null);
+  const tenuePiece = tenue.slice(1).map((v) => dist(v.descripteur, piece.descripteur)).filter((x) => x != null).sort((x, y) => x - y)[0] ?? null;
+  const doublons = db.prepare('SELECT user_id, descripteur FROM visages_comptes WHERE user_id != ?').all(req.user.id)
+    .filter((r) => vision.distanceVisage(selfie.descripteur, vision.depuisBlob(r.descripteur)) < 0.4).map((r) => r.user_id);
+  const controles = {
+    selfie_piece: dist(selfie.descripteur, piece.descripteur),
+    selfie_profil: dist(selfie.descripteur, profil.descripteur),
+    selfie_tenue: dist(selfie.descripteur, tenue[0].descripteur),
+    tenue_piece: tenuePiece,
+    lacet_profil: arrondi(profil.lacet),
+    doublons,
+    alertes: [],
+  };
+  const A = controles.alertes;
+  if (controles.selfie_piece == null || controles.selfie_piece >= 0.6) A.push('❌ Le selfie ne correspond pas à la photo de la pièce.');
+  else if (controles.selfie_piece >= 0.5) A.push('⚠️ Ressemblance faible entre le selfie et la photo de la pièce (photo ancienne ?).');
+  if (controles.selfie_profil == null || controles.selfie_profil >= 0.6) A.push('⚠️ La photo tête tournée ne semble pas montrer la même personne.');
+  if (controles.selfie_tenue == null || controles.selfie_tenue >= 0.6) A.push('❌ La personne qui tient la pièce ne semble pas être la même que sur le selfie.');
+  if (tenuePiece == null) A.push('⚠️ La photo de la pièce tenue en main n\'a pas pu être lue : comparez à l\'œil.');
+  else if (tenuePiece >= 0.6) A.push('❌ La pièce tenue en main ne semble pas être celle envoyée.');
+  if (doublons.length) A.push(`🚨 Même visage que le(s) compte(s) ${doublons.join(', ')} : risque de comptes multiples.`);
+
+  const fichiers = {};
+  for (const [cle, buf] of Object.entries(images)) {
+    fichiers[cle] = `${crypto.randomBytes(16).toString('hex')}.bin`;
+    fs.writeFileSync(path.join(IDENTITES_DIR, fichiers[cle]), chiffrer(buf), { mode: 0o600 });
+  }
+  const donnees = { ...champs, consentement: undefined, telephone: req.user.telephone, ip: req.ip, navigateur: String(req.get('user-agent') || '').slice(0, 200) };
+  if (avant) {
+    db.prepare(`INSERT INTO identites_archives (user_id, statut, donnees, fichiers, controles, motif, soumis_le, decide_le, decide_par)
+      SELECT user_id, statut, donnees, fichiers, controles, motif, soumis_le, decide_le, decide_par FROM identites WHERE user_id = ?`).run(req.user.id);
+  }
+  db.prepare(`INSERT OR REPLACE INTO identites (user_id, statut, donnees, piece_hash, fichiers, controles) VALUES (?, 'en_attente', ?, ?, ?, ?)`)
+    .run(req.user.id, chiffrer(Buffer.from(JSON.stringify(donnees))), pieceHash, JSON.stringify(fichiers), JSON.stringify(controles));
+  db.prepare('INSERT OR REPLACE INTO visages_comptes (user_id, descripteur) VALUES (?, ?)').run(req.user.id, vision.versBlob(selfie.descripteur));
+  journal(req, 'identite_soumise', null, `${A.length} alerte(s)`);
+  res.status(201).json({ statut: 'en_attente' });
 });
 
 // ---------- Recherche par visage pour les citoyens identifiés ----------
@@ -931,11 +1136,19 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
   if (!req.user && !req.org) {
     return res.status(401).json({ erreur: 'Identifiez-vous avec votre numéro de téléphone pour publier.', connexion: true });
   }
+  const b = { ...req.body };
+  const type = TYPES.includes(b.type) ? b.type : undefined;
+  // Identité vérifiée obligatoire pour publier. Exception : signaler une personne trouvée (jamais public, urgent).
+  const identite = req.user ? stmtIdentite.get(req.user.id) : null;
+  const sansIdentite = type === 'personne' && b.statut === 'trouve';
+  if (req.user && !sansIdentite && !['en_attente', 'verifie'].includes(identite?.statut)) {
+    return res.status(403).json({ identite: true, erreur: identite?.statut === 'refuse'
+      ? `Vérification d'identité refusée (${identite.motif}). Recommencez la vérification pour publier.`
+      : 'Pour publier un avis, vérifiez d\'abord votre identité (pièce d\'identité, photo, adresse). C\'est gratuit.' });
+  }
   if (req.user && !quotaPublicationsCompte(req.user.id)) {
     return res.status(429).json({ erreur: `${PUBLICATIONS_PAR_JOUR} avis par jour au maximum. Réessayez demain.` });
   }
-  const b = { ...req.body };
-  const type = TYPES.includes(b.type) ? b.type : undefined;
   if (type === 'suspect' && !ORG_SUSPECTS.includes(req.org?.type)) {
     return res.status(403).json({ erreur: 'Seules la Police et la Gendarmerie peuvent publier un avis de recherche de suspect.' });
   }
@@ -1021,7 +1234,7 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
         normaliserNumero(champs.numero_serie) || null, champs.reference_plainte, champs.lien,
         // Disparition signalée par un particulier : publiée seulement après vérification par une autorité
         // (empêche les faux avis destinés à récupérer un enfant ou à retrouver une personne en fuite).
-        type === 'personne' && champs.statut === 'perdu' && !req.org ? 0 : 1);
+        (type === 'personne' && champs.statut === 'perdu' && !req.org) || (req.user && !sansIdentite && identite.statut !== 'verifie') ? 0 : 1);
     const avis = stmt.avisComplet.get(Number(lastInsertRowid));
     const alertes = lancerDiffusion(avis, req);
     if (!avis.verifie) {
@@ -1232,6 +1445,9 @@ admin.post('/avis/:id/valider', (req, res) => {
   const id = Number(req.params.id) || 0;
   const avant = stmt.avisPrive.get(id);
   if (!avant) return res.status(404).json({ erreur: 'Avis introuvable.' });
+  if (!avant.verifie && avant.user_id && stmtIdentite.get(avant.user_id)?.statut !== 'verifie') {
+    return res.status(409).json({ erreur: 'Vérifiez d\'abord l\'identité de l\'auteur (section « Identités à vérifier »).', identite: true });
+  }
   db.prepare('UPDATE avis SET protege = 1, masque = 0, verifie = 1 WHERE id = ?').run(id);
   journal(req, 'verification', id);
   res.json({ ok: true, alertes: avant.verifie ? 0 : lancerDiffusion(stmt.avisComplet.get(id), null) });
@@ -1255,6 +1471,31 @@ admin.post('/utilisateurs/:id', (req, res) => {
   if (req.body.bloque) db.prepare('DELETE FROM sessions_compte WHERE user_id = ?').run(id);
   journal(req, req.body.bloque ? 'blocage_compte' : 'deblocage_compte', null, `compte:${id}`);
   res.json({ ok: true });
+});
+
+// Identités à vérifier : données déchiffrées pour l'administrateur seulement, chaque consultation journalisée.
+admin.get('/identites', (req, res) => {
+  const liste = db.prepare(`SELECT i.user_id FROM identites i WHERE i.statut = 'en_attente' ORDER BY i.soumis_le LIMIT 50`).all()
+    .map((r) => ({ ...lireIdentite(r.user_id),
+      avis_en_attente: db.prepare('SELECT COUNT(*) AS n FROM avis WHERE user_id = ? AND verifie = 0').get(r.user_id).n }));
+  if (liste.length) journal(req, 'consultation_identites', null, liste.map((i) => `compte:${i.user_id}`).join(', '));
+  res.json(liste);
+});
+
+admin.get('/identites/:id/images/:cle', (req, res) => {
+  const img = imageIdentite(Number(req.params.id) || 0, req.params.cle);
+  if (!img) return res.status(404).json({ erreur: 'Image introuvable.' });
+  journal(req, 'image_identite', null, `compte:${req.params.id} · ${req.params.cle}`);
+  res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }).send(img);
+});
+
+admin.post('/identites/:id', (req, res) => {
+  const verifie = req.body?.decision === 'verifie';
+  const motif = texte(req.body?.motif, { max: 200 });
+  if (!verifie && req.body?.decision !== 'refuse') return res.status(400).json({ erreur: 'Décision invalide.' });
+  if (!verifie && !motif) return res.status(400).json({ erreur: 'Indiquez le motif du refus.' });
+  const erreur = deciderIdentite(req, Number(req.params.id) || 0, verifie, motif);
+  erreur ? res.status(409).json({ erreur }) : res.json({ ok: true });
 });
 
 admin.get('/journal', (req, res) => {
@@ -1409,6 +1650,18 @@ pro.post('/avis/:id/suivi', (req, res) => {
   }
   // Jamais de « retrouvé » sur un avis non vérifié : le déclarant est peut-être celui qui cherche l'enfant pour lui nuire.
   if (!a.verifie && action === 'retrouve') return res.status(409).json({ erreur: 'Vérifiez d\'abord l\'identité du déclarant.' });
+  // Publier une disparition = avoir contrôlé l'identité du déclarant (pièce, selfies, adresse).
+  if (!a.verifie && action === 'verifie' && a.user_id) {
+    const statutId = stmtIdentite.get(a.user_id)?.statut;
+    if (statutId !== 'verifie') {
+      if (statutId !== 'en_attente' || req.body?.identite !== true) {
+        return res.status(409).json({ identite: true, erreur: statutId === 'en_attente'
+          ? 'Contrôlez la pièce d\'identité et les photos du déclarant, puis confirmez.'
+          : 'Le déclarant n\'a pas d\'identité vérifiée : publication impossible.' });
+      }
+      deciderIdentite(req, a.user_id, true);
+    }
+  }
   db.prepare('INSERT INTO suivis (avis_id, org_id, action, message) VALUES (?, ?, ?, ?)').run(a.id, req.org.id, action, message);
   let alertes = 0;
   if (action === 'masque') db.prepare('UPDATE avis SET masque = 1 WHERE id = ?').run(a.id);
@@ -1429,6 +1682,30 @@ pro.post('/avis/:id/suivi', (req, res) => {
   };
   if (libelles[action]) notifierFamille(a.id, { title: `${libelles[action]} — ${req.org.nom}`, body: message || 'Ouvrez votre avis pour les détails.' });
   res.status(201).json({ ok: true, alertes });
+});
+
+// Identité du déclarant d'une disparition : Police, Gendarmerie, protection de l'enfance. Journalisé.
+function identiteDeclarant(req, res) {
+  if (!ORG_VERIFICATEURS.includes(req.org.type)) { res.status(403).json({ erreur: 'Réservé à la Police, la Gendarmerie et la protection de l\'enfance.' }); return null; }
+  const a = stmt.avisPrive.get(Number(req.params.id) || 0);
+  if (!a || a.type !== 'personne' || a.statut !== 'perdu' || !a.user_id) { res.status(404).json({ erreur: 'Aucune identité pour cet avis.' }); return null; }
+  return a;
+}
+pro.get('/avis/:id/identite', (req, res) => {
+  const a = identiteDeclarant(req, res);
+  if (!a) return;
+  const i = lireIdentite(a.user_id);
+  if (!i) return res.status(404).json({ erreur: 'Le déclarant n\'a pas fait vérifier son identité.' });
+  journal(req, 'consultation_identite', a.id, `compte:${a.user_id}`);
+  res.json(i);
+});
+pro.get('/avis/:id/identite/images/:cle', (req, res) => {
+  const a = identiteDeclarant(req, res);
+  if (!a) return;
+  const img = imageIdentite(a.user_id, req.params.cle);
+  if (!img) return res.status(404).json({ erreur: 'Image introuvable.' });
+  journal(req, 'image_identite', a.id, `compte:${a.user_id} · ${req.params.cle}`);
+  res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }).send(img);
 });
 
 // Données sensibles (signalements confidentiels, visages) : organisations habilitées seulement.
@@ -1519,6 +1796,7 @@ app.use((err, req, res, _next) => {
 
 const server = app.listen(PORT, () => {
   console.log(`Avis de recherche → http://localhost:${PORT}`);
+  if (!process.env.IDENTITE_KEY) console.warn('⚠️ IDENTITE_KEY non définie : clé de chiffrement des pièces d\'identité stockée avec les données (DATA_DIR).');
   if (!sms.configure()) console.warn('⚠️ SMS_PROVIDER non configuré : aucun compte citoyen ne peut être créé.');
   // Charge le modèle de vision dès le démarrage : la première recherche par photo reste rapide.
   vision.prechauffer().then(reindexerVisages).catch((err) => console.error('vision indisponible :', err.message));

@@ -62,6 +62,7 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 | `TWILIO_SID` / `TWILIO_TOKEN` / `TWILIO_FROM` | — | Alternative Twilio |
 | `SMS_INDICATIFS` | `+221` | Indicatifs acceptés, séparés par des virgules (anti-fraude SMS) |
 | `SMS_MAX_JOUR` | `3000` | Plafond global de SMS par jour (protège la facture) |
+| `IDENTITE_KEY` | générée dans `DATA_DIR/identite.key` | Clé de chiffrement des pièces d'identité : **à fournir et sauvegarder à part** |
 | `VISAGE_RECHERCHES_JOUR` | `10` | Recherches par visage par jour et par compte citoyen |
 
 ## Production
@@ -86,9 +87,20 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
 
 ## Identité, vérification et sécurité des personnes
 
-- **Tout est gratuit, mais rien n'est anonyme** : publier exige un compte vérifié par SMS (prénom + nom).
-  Au Sénégal, chaque SIM est enregistrée à une pièce d'identité. Codes : 6 chiffres, 10 min, 5 essais,
-  3 codes / 15 min et 10 / jour par numéro. L'admin peut bloquer un compte (faux avis).
+- **Tout est gratuit, mais rien n'est anonyme** : compte vérifié par SMS (codes : 6 chiffres, 10 min, 5 essais,
+  3 codes / 15 min et 10 / jour par numéro). L'admin peut bloquer un compte (faux avis).
+- **Publier exige une identité vérifiée** (`/#/identite`, une seule fois) : nom, date de naissance (majeur),
+  adresse, pièce (CNI CEDEAO, passeport, permis, carte de séjour) recto/verso, selfie de face, selfie tête
+  tournée (une photo imprimée ne tourne pas) et selfie en tenant la pièce. Contrôles automatiques :
+  qualité des photos, tête réellement tournée (bloquants) ; ressemblance selfie ↔ pièce ↔ photo avec la pièce,
+  même visage sur un autre compte (signalés). **Décision humaine** : l'administrateur, ou la Police / Gendarmerie /
+  protection de l'enfance pour une disparition (bouton « Identité contrôlée : publier »). Résultat envoyé par SMS.
+  Une pièce = un seul compte. Pendant la vérification, les avis sont enregistrés mais pas publiés.
+  Exception : signaler une personne trouvée (confidentiel, urgent) ne demande pas cette vérification.
+- **Données d'identité** : images et informations chiffrées (AES-256-GCM) dans `DATA_DIR/identites` et la base ;
+  jamais servies publiquement ; chaque consultation est journalisée ; dossiers refusés archivés comme preuve.
+  **Définir `IDENTITE_KEY`** en production et la sauvegarder séparément (sans elle, les dossiers sont illisibles).
+  Durée de conservation, droit d'accès et de rectification : à fixer avec la CDP avant lancement.
 - **Disparition déclarée par un citoyen = en attente** : invisible, aucune alerte, tant que la Police, la
   Gendarmerie ou la protection de l'enfance n'a pas vérifié l'identité du déclarant et son lien avec la
   personne (bouton « ✅ Vérifié : publier »). « Pris en charge » ne publie pas. Aucun « retrouvé » ni

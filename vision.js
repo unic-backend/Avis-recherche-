@@ -125,6 +125,19 @@ function geometrie(f) {
 
 const detecter = async (img, opt) => faceapi.detectAllFaces(img, opt).withFaceLandmarks().withFaceDescriptors();
 
+// Descripteur du visage f calculé sur l'image redressée (yeux à l'horizontale) ; null si le redressement échoue.
+async function descripteurRedresse(img, f, g, opt) {
+  if (Math.abs(g.roulis) < 4 * Math.PI / 180) return new Float32Array(f.descriptor);
+  const [h, w] = img.shape;
+  const redresse = tf.tidy(() => tf.cast(tf.clipByValue(tf.squeeze(tf.image.rotateWithOffset(
+    tf.expandDims(tf.cast(img, 'float32')), g.roulis, 0, [g.centre.x / w, g.centre.y / h])), 0, 255), 'int32'));
+  try {
+    const proche = (d) => Math.hypot(d.detection.box.x + d.detection.box.width / 2 - g.centre.x, d.detection.box.y + d.detection.box.height / 2 - g.centre.y);
+    const [f2] = (await detecter(redresse, opt)).sort((a, b) => proche(a) - proche(b));
+    return f2 && proche(f2) < f.detection.box.width ? new Float32Array(f2.descriptor) : null;
+  } finally { redresse.dispose(); }
+}
+
 /**
  * Analyse le visage d'une photo : { nb, qualite, descripteur }.
  * nb = nombre de visages nets ; le descripteur n'est fourni que s'il y en a exactement un
@@ -138,7 +151,6 @@ function visage(jpegBuffer, { exigence = 'normale' } = {}) {
   return enSerie(async () => {
     const opt = await modelesVisages();
     const img = decoder(jpegBuffer);
-    let redresse;
     try {
       const r = (await detecter(img, opt)).filter(nets(img.shape[1]));
       if (r.length !== 1) return { nb: r.length, qualite: r.length ? 'plusieurs' : 'aucun', descripteur: null };
@@ -148,20 +160,35 @@ function visage(jpegBuffer, { exigence = 'normale' } = {}) {
       if (f.detection.score < q.score) return refus('flou');
       if (f.detection.box.width < q.largeurPx) return refus('petit');
       if (Math.abs(g.lacet) > q.lacet) return refus('profil');
-      if (Math.abs(g.roulis) < 4 * Math.PI / 180) return { nb: 1, qualite: 'ok', descripteur: new Float32Array(f.descriptor) };
-      // Redressement autour du milieu des yeux, puis nouvelle analyse du visage le plus proche de ce point.
-      const [h, w] = img.shape;
-      redresse = tf.tidy(() => tf.cast(tf.clipByValue(tf.squeeze(tf.image.rotateWithOffset(
-        tf.expandDims(tf.cast(img, 'float32')), g.roulis, 0, [g.centre.x / w, g.centre.y / h])), 0, 255), 'int32'));
-      const proche = (d) => Math.hypot(d.detection.box.x + d.detection.box.width / 2 - g.centre.x, d.detection.box.y + d.detection.box.height / 2 - g.centre.y);
-      const [f2] = (await detecter(redresse, opt)).sort((a, b) => proche(a) - proche(b));
-      if (f2 && proche(f2) < f.detection.box.width) return { nb: 1, qualite: 'ok', descripteur: new Float32Array(f2.descriptor) };
+      const d = await descripteurRedresse(img, f, g, opt);
+      if (d) return { nb: 1, qualite: 'ok', descripteur: d, lacet: g.lacet };
       return exigence === 'stricte' || Math.abs(g.roulis) > ROULIS_MAX ? refus('incline')
-        : { nb: 1, qualite: 'ok', descripteur: new Float32Array(f.descriptor) };
-    } finally {
-      img.dispose();
-      redresse?.dispose();
-    }
+        : { nb: 1, qualite: 'ok', descripteur: new Float32Array(f.descriptor), lacet: g.lacet };
+    } finally { img.dispose(); }
+  });
+}
+
+/**
+ * Tous les visages d'une photo, du plus grand au plus petit : [{ score, largeurPx, lacet, descripteur }].
+ * Sert à la vérification d'identité : photo de la pièce (avec parfois une petite photo « fantôme ») et
+ * selfie en tenant la pièce (deux visages : la personne et la photo de la pièce).
+ */
+function visages(jpegBuffer, { scoreMin = 0.6, largeurMin = 30 } = {}) {
+  return enSerie(async () => {
+    const opt = await modelesVisages();
+    const img = decoder(jpegBuffer);
+    try {
+      const r = (await detecter(img, opt)).filter((f) => f.detection.score >= scoreMin && f.detection.box.width >= largeurMin)
+        .sort((a, b) => b.detection.box.width - a.detection.box.width).slice(0, 4);
+      const out = [];
+      for (const f of r) {
+        const g = geometrie(f);
+        const d = await descripteurRedresse(img, f, g, opt);
+        out.push({ score: f.detection.score, largeurPx: Math.round(f.detection.box.width), lacet: g.lacet,
+          descripteur: d || (Math.abs(g.roulis) <= ROULIS_MAX ? new Float32Array(f.descriptor) : null) });
+      }
+      return out;
+    } finally { img.dispose(); }
   });
 }
 
@@ -182,6 +209,6 @@ const attente = () => enSerie(() => {});
 const VERSION_VISAGE = 2;
 
 module.exports = {
-  empreinte, similarite, detecterVisages, visage, distanceVisage, versBlob, depuisBlob, attente, VERSION_VISAGE,
+  empreinte, similarite, detecterVisages, visage, visages, distanceVisage, versBlob, depuisBlob, attente, VERSION_VISAGE,
   prechauffer: () => Promise.all([modele(), modelesVisages()]),
 };

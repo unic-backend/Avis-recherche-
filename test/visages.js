@@ -16,6 +16,7 @@ const VISAGES = {
   c: ['sample2.jpg', [1447, 153, 193, 243]],
   d: ['sample5.jpg', [1112, 197, 159, 236]],
   e: ['sample6.jpg', [1180, 304, 188, 280]],
+  f: ['sample5.jpg', [597, 414, 166, 248]], // tête tournée (lacet ≈ 0,35)
 };
 
 /** Recadre un visage (marge, décalage, échelle, luminosité, rotation en degrés) et renvoie un JPEG en data URL. */
