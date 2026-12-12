@@ -127,6 +127,11 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
   (suspects) sont réservés à la Police et à la Gendarmerie, sans alerte push (risque de lynchage).
 - **Vols** : objets, animaux, motos et voitures. Plaque, châssis, IMEI : `/#/verifier` (numéro entier
   obligatoire ; le n° de série est masqué au public).
+- **Comptes autorités à deux facteurs** : mot de passe de l'organisation + code SMS envoyé au portable personnel
+  d'un agent enregistré par l'administrateur (1 à 20 par organisation, bouton « Agents »). Un mot de passe divulgué
+  ne suffit pas. Chaque connexion et chaque action portent le numéro de l'agent ; un agent retiré est déconnecté
+  immédiatement. Organisation sans agent : connexion impossible (ajouter les agents après la mise à jour ;
+  les sessions ouvertes avant sont fermées).
 - **Journal** : accès aux données confidentielles, vérifications, recherches par visage, blocages (`/#/admin`).
   Nominatif (numéro de l'administrateur). **Scellé** : chaque action est chaînée à la précédente (HMAC avec
   `SECRET`) ; une modification ou un effacement dans la base est signalé (page admin, démarrage). Le sceau du

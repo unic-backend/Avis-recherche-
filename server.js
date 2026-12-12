@@ -245,6 +245,11 @@ for (const [nom, def] of [['protege', 'INTEGER NOT NULL DEFAULT 0'], ['lat', 'RE
 for (const table of ['identites', 'identites_archives']) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === 'smile')) db.exec(`ALTER TABLE ${table} ADD COLUMN smile BLOB`);
 }
+// Second facteur des autorités : portables des agents ; chaque session est rattachée à un agent.
+if (!db.prepare('PRAGMA table_info(organisations)').all().some((c) => c.name === 'agents')) {
+  db.exec("ALTER TABLE organisations ADD COLUMN agents TEXT NOT NULL DEFAULT '[]'");
+}
+if (!db.prepare('PRAGMA table_info(sessions)').all().some((c) => c.name === 'agent')) db.exec('ALTER TABLE sessions ADD COLUMN agent TEXT');
 const journalAncien = !db.prepare('PRAGMA table_info(journal)').all().some((c) => c.name === 'sceau');
 if (journalAncien) db.exec('ALTER TABLE journal ADD COLUMN sceau TEXT');
 // Anciennes bases : les contraintes CHECK (catégories, situations) ne s'élargissent qu'en reconstruisant la table.
@@ -423,7 +428,7 @@ function verifierJournal() {
   }
   return { ok: true, lignes };
 }
-const acteur = (req) => (req.org ? `org:${req.org.id} ${req.org.nom}`
+const acteur = (req) => (req.org ? `org:${req.org.id} ${req.org.nom}${req.org.agent ? ` · ${req.org.agent}` : ''}`
   : req.admin ? `admin${req.user ? ` ${req.user.telephone}` : ''}`
   : req.user ? `compte:${req.user.id} ${req.user.telephone}` : 'admin');
 function journal(req, action, avisId = null, detail = null) {
@@ -799,8 +804,8 @@ function lireCookie(req, nom) {
   const c = (req.headers.cookie || '').split(/;\s*/).find((x) => x.startsWith(nom + '='));
   try { return c ? decodeURIComponent(c.slice(nom.length + 1)) : null; } catch { return null; }
 }
-const stmtSession = db.prepare(`SELECT o.* FROM sessions s JOIN organisations o ON o.id = s.org_id
-  WHERE s.token_hash = ? AND s.expire_le > datetime('now') AND o.actif = 1`);
+const stmtSession = db.prepare(`SELECT o.*, s.agent FROM sessions s JOIN organisations o ON o.id = s.org_id
+  WHERE s.token_hash = ? AND s.expire_le > datetime('now') AND o.actif = 1 AND s.agent IS NOT NULL`);
 const stmtSessionCompte = db.prepare(`SELECT u.* FROM sessions_compte s JOIN utilisateurs u ON u.id = s.user_id
   WHERE s.token_hash = ? AND s.expire_le > datetime('now') AND u.bloque = 0`);
 app.use('/api', (req, res, next) => {
@@ -830,40 +835,55 @@ const comptePublic = (u) => {
     verification_externe: smile.actif ? 'Smile ID' : null };
 };
 
-app.post('/api/compte/code', limiteur(10, 60 * 60 * 1000), async (req, res) => {
-  const tel = normaliserTel(req.body?.telephone);
-  if (!tel) return res.status(400).json({ erreur: 'Numéro de téléphone invalide.' });
-  if (!INDICATIFS_SMS.some((i) => tel.startsWith(i))) return res.status(400).json({ erreur: 'Seuls les numéros sénégalais sont acceptés.' });
-  if (db.prepare('SELECT 1 FROM utilisateurs WHERE telephone = ? AND bloque = 1').get(tel)) {
-    return res.status(403).json({ erreur: 'Ce compte est suspendu. Contactez l\'équipe de la plateforme.' });
-  }
-  if (!quotaCodesParTel(tel)) return res.status(429).json({ erreur: 'Trop de codes demandés pour ce numéro. Réessayez dans 15 minutes.' });
-  if (!quotaCodesParTelJour(tel)) return res.status(429).json({ erreur: 'Trop de codes demandés pour ce numéro aujourd\'hui. Réessayez demain.' });
-  if (!quotaSmsJour('global')) return res.status(503).json({ erreur: 'Service très sollicité. Réessayez plus tard.' });
+// Code à 6 chiffres par SMS (10 min, 5 essais) : comptes citoyens et agents des autorités.
+// Renvoient null si tout va bien, sinon [statut HTTP, message].
+async function envoyerCode(tel, message) {
+  if (!quotaCodesParTel(tel)) return [429, 'Trop de codes demandés pour ce numéro. Réessayez dans 15 minutes.'];
+  if (!quotaCodesParTelJour(tel)) return [429, 'Trop de codes demandés pour ce numéro aujourd\'hui. Réessayez demain.'];
+  if (!quotaSmsJour('global')) return [503, 'Service très sollicité. Réessayez plus tard.'];
   const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
   db.prepare(`INSERT OR REPLACE INTO codes_sms (telephone, code_hash, expire_le, essais)
     VALUES (?, ?, datetime('now', '+10 minutes'), 0)`).run(tel, hmac(`${tel}:${code}`));
   try {
-    await sms.envoyerSms(tel, `Avis de recherche : votre code est ${code}. Ne le communiquez a personne, meme a un agent.`);
+    await sms.envoyerSms(tel, message(code));
   } catch (err) {
     console.error('sms', err.message);
     db.prepare('DELETE FROM codes_sms WHERE telephone = ?').run(tel);
-    return res.status(503).json({ erreur: 'Envoi du SMS impossible pour le moment. Réessayez plus tard.' });
+    return [503, 'Envoi du SMS impossible pour le moment. Réessayez plus tard.'];
   }
+  return null;
+}
+
+function verifierCode(tel, saisi) {
+  const code = typeof saisi === 'string' ? saisi.replace(/\s/g, '') : '';
+  const row = tel && db.prepare("SELECT * FROM codes_sms WHERE telephone = ? AND expire_le > datetime('now')").get(tel);
+  if (!row || !/^\d{6}$/.test(code)) return [400, 'Code invalide ou expiré. Demandez un nouveau code.'];
+  if (!crypto.timingSafeEqual(Buffer.from(row.code_hash, 'hex'), Buffer.from(hmac(`${tel}:${code}`), 'hex'))) {
+    // 5 essais au maximum par code : deviner un code à 6 chiffres devient impossible.
+    if (row.essais + 1 >= 5) db.prepare('DELETE FROM codes_sms WHERE telephone = ?').run(tel);
+    else db.prepare('UPDATE codes_sms SET essais = essais + 1 WHERE telephone = ?').run(tel);
+    return [400, 'Code incorrect.'];
+  }
+  return null;
+}
+const smsAccepte = (tel) => INDICATIFS_SMS.some((i) => tel.startsWith(i));
+
+app.post('/api/compte/code', limiteur(10, 60 * 60 * 1000), async (req, res) => {
+  const tel = normaliserTel(req.body?.telephone);
+  if (!tel) return res.status(400).json({ erreur: 'Numéro de téléphone invalide.' });
+  if (!smsAccepte(tel)) return res.status(400).json({ erreur: 'Seuls les numéros sénégalais sont acceptés.' });
+  if (db.prepare('SELECT 1 FROM utilisateurs WHERE telephone = ? AND bloque = 1').get(tel)) {
+    return res.status(403).json({ erreur: 'Ce compte est suspendu. Contactez l\'équipe de la plateforme.' });
+  }
+  const echec = await envoyerCode(tel, (code) => `Avis de recherche : votre code est ${code}. Ne le communiquez a personne, meme a un agent.`);
+  if (echec) return res.status(echec[0]).json({ erreur: echec[1] });
   res.json({ ok: true, telephone: tel });
 });
 
 app.post('/api/compte/connexion', limiteur(30, 15 * 60 * 1000), (req, res) => {
   const tel = normaliserTel(req.body?.telephone);
-  const code = typeof req.body?.code === 'string' ? req.body.code.replace(/\s/g, '') : '';
-  const row = tel && db.prepare("SELECT * FROM codes_sms WHERE telephone = ? AND expire_le > datetime('now')").get(tel);
-  if (!row || !/^\d{6}$/.test(code)) return res.status(400).json({ erreur: 'Code invalide ou expiré. Demandez un nouveau code.' });
-  if (!crypto.timingSafeEqual(Buffer.from(row.code_hash, 'hex'), Buffer.from(hmac(`${tel}:${code}`), 'hex'))) {
-    // 5 essais au maximum par code : deviner un code à 6 chiffres devient impossible.
-    if (row.essais + 1 >= 5) db.prepare('DELETE FROM codes_sms WHERE telephone = ?').run(tel);
-    else db.prepare('UPDATE codes_sms SET essais = essais + 1 WHERE telephone = ?').run(tel);
-    return res.status(400).json({ erreur: 'Code incorrect.' });
-  }
+  const echec = verifierCode(tel, req.body?.code);
+  if (echec) return res.status(echec[0]).json({ erreur: echec[1] });
   let u = db.prepare('SELECT * FROM utilisateurs WHERE telephone = ?').get(tel);
   if (u?.bloque) return res.status(403).json({ erreur: 'Ce compte est suspendu.' });
   if (!u) {
@@ -1621,10 +1641,18 @@ async function verifierMdp(mdp, stocke) {
 // Hash factice : un identifiant inconnu prend autant de temps qu'un mauvais mot de passe.
 const HASH_FACTICE = `${'0'.repeat(32)}:${'0'.repeat(128)}`;
 const nouveauMdp = () => crypto.randomBytes(12).toString('base64url');
-const ORG_COLS = 'id, nom, type, telephone, zone, lat, lng, rayon_km, identifiant, actif, cree_le';
+const ORG_COLS = 'id, nom, type, telephone, zone, lat, lng, rayon_km, identifiant, actif, cree_le, agents';
+
+// Portables personnels des agents (second facteur) : 1 à 20 numéros recevant les SMS.
+function lireAgents(v) {
+  const brut = (Array.isArray(v) ? v : String(v ?? '').split(/[,;\n]/)).map((t) => String(t).trim()).filter(Boolean);
+  const tels = [...new Set(brut.map(normaliserTel))];
+  return brut.length && tels.length <= 20 && tels.every((t) => t && smsAccepte(t)) ? tels : undefined;
+}
 
 admin.get('/organisations', (req, res) => {
-  res.json(db.prepare(`SELECT ${ORG_COLS} FROM organisations ORDER BY actif DESC, type, nom`).all());
+  res.json(db.prepare(`SELECT ${ORG_COLS} FROM organisations ORDER BY actif DESC, type, nom`).all()
+    .map((o) => ({ ...o, agents: JSON.parse(o.agents) })));
 });
 
 admin.post('/organisations', async (req, res) => {
@@ -1640,6 +1668,7 @@ admin.post('/organisations', async (req, res) => {
     zone: national ? 'National' : texte(b.zone, { min: 2, max: 80 }),
     rayon: national ? null : ORG_RAYONS_KM.includes(Number(b.rayon)) ? Number(b.rayon) : undefined,
     position: national ? null : pos || undefined,
+    agents: lireAgents(b.agents),
   };
   const invalides = Object.entries(champs).filter(([, v]) => v === undefined).map(([k]) => k);
   if (invalides.length) return res.status(400).json({ erreur: 'Champs invalides.', champs: invalides });
@@ -1647,9 +1676,10 @@ admin.post('/organisations', async (req, res) => {
     return res.status(409).json({ erreur: 'Cet identifiant existe déjà.', champs: ['identifiant'] });
   }
   const mdp = nouveauMdp();
-  const { lastInsertRowid } = db.prepare(`INSERT INTO organisations (nom, type, telephone, zone, lat, lng, rayon_km, identifiant, mdp_hash)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(champs.nom, champs.type, champs.telephone, champs.zone,
-    pos?.lat ?? null, pos?.lng ?? null, champs.rayon, champs.identifiant, await hacherMdp(mdp));
+  const { lastInsertRowid } = db.prepare(`INSERT INTO organisations (nom, type, telephone, zone, lat, lng, rayon_km, identifiant, mdp_hash, agents)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(champs.nom, champs.type, champs.telephone, champs.zone,
+    pos?.lat ?? null, pos?.lng ?? null, champs.rayon, champs.identifiant, await hacherMdp(mdp), JSON.stringify(champs.agents));
+  journal(req, 'organisation_creee', null, `${champs.identifiant} · agents ${champs.agents.join(', ')}`);
   // Le mot de passe n'est affiché qu'une fois : il n'est stocké que sous forme de hash.
   res.status(201).json({ id: Number(lastInsertRowid), identifiant: champs.identifiant, motdepasse: mdp });
 });
@@ -1658,10 +1688,19 @@ admin.post('/organisations/:id', async (req, res) => {
   const id = Number(req.params.id) || 0;
   if (!db.prepare('SELECT 1 FROM organisations WHERE id = ?').get(id)) return res.status(404).json({ erreur: 'Organisation introuvable.' });
   const r = { ok: true };
+  const agents = req.body?.agents === undefined ? null : lireAgents(req.body.agents);
+  if (agents === undefined) return res.status(400).json({ erreur: 'Numéros de portable invalides (1 à 20, numéros sénégalais).', champs: ['agents'] });
   if (typeof req.body?.actif === 'boolean') db.prepare('UPDATE organisations SET actif = ? WHERE id = ?').run(req.body.actif ? 1 : 0, id);
   if (req.body?.reinitialiser === true) {
     r.motdepasse = nouveauMdp();
     db.prepare('UPDATE organisations SET mdp_hash = ? WHERE id = ?').run(await hacherMdp(r.motdepasse), id);
+  }
+  if (agents) {
+    db.prepare('UPDATE organisations SET agents = ? WHERE id = ?').run(JSON.stringify(agents), id);
+    // Agent retiré : ses sessions sont coupées immédiatement.
+    const retires = db.prepare('SELECT agent FROM sessions WHERE org_id = ?').all(id).map((x) => x.agent).filter((a) => !agents.includes(a));
+    for (const a of retires) db.prepare('DELETE FROM sessions WHERE org_id = ? AND agent IS ?').run(id, a);
+    journal(req, 'agents_modifies', null, `organisation ${id} · ${agents.join(', ')}`);
   }
   // Désactivation ou nouveau mot de passe : toutes les sessions ouvertes sont coupées.
   if (req.body?.actif === false || r.motdepasse) db.prepare('DELETE FROM sessions WHERE org_id = ?').run(id);
@@ -1675,21 +1714,41 @@ app.get('/api/partenaires', (req, res) => {
   res.json(db.prepare('SELECT nom, type, telephone, zone FROM organisations WHERE actif = 1 ORDER BY type, nom').all());
 });
 
-const orgPublique = (o) => ({ id: o.id, nom: o.nom, type: o.type, telephone: o.telephone, zone: o.zone, rayon_km: o.rayon_km });
+const orgPublique = (o) => ({ id: o.id, nom: o.nom, type: o.type, telephone: o.telephone, zone: o.zone, rayon_km: o.rayon_km, agent: o.agent });
 
-app.post('/api/pro/connexion', limiteur(10, 15 * 60 * 1000), async (req, res) => {
-  const { identifiant, motdepasse } = req.body || {};
+// Deux facteurs : mot de passe de l'organisation + code SMS envoyé au portable personnel d'un agent
+// enregistré par l'administrateur. Un mot de passe divulgué ne suffit pas ; chaque action porte le numéro de l'agent.
+// Étape 1 : identifiant, mot de passe, portable → code envoyé. Étape 2 : les mêmes + code → session.
+app.post('/api/pro/connexion', limiteur(20, 15 * 60 * 1000), async (req, res) => {
+  const { identifiant, motdepasse, code } = req.body || {};
   const o = typeof identifiant === 'string'
     ? db.prepare('SELECT * FROM organisations WHERE identifiant = ? AND actif = 1').get(identifiant.trim().toLowerCase())
     : null;
   const ok = await verifierMdp(motdepasse, o?.mdp_hash || HASH_FACTICE);
   if (!o || !ok) return res.status(401).json({ erreur: 'Identifiant ou mot de passe incorrect.' });
+  const agents = JSON.parse(o.agents);
+  if (!agents.length) return res.status(403).json({ erreur: 'Aucun agent enregistré pour cet accès. Demandez à l\'équipe de la plateforme d\'ajouter vos numéros de portable.' });
+  const tel = normaliserTel(req.body?.telephone);
+  if (!tel) return res.status(400).json({ erreur: 'Indiquez votre numéro de portable d\'agent.', agent: true });
+  if (!agents.includes(tel)) {
+    journal({ org: { ...o, agent: tel } }, 'connexion_refusee', null, 'numéro non enregistré');
+    return res.status(403).json({ erreur: 'Ce numéro n\'est pas enregistré pour cet accès.', agent: true });
+  }
+  if (code === undefined) {
+    const echec = await envoyerCode(tel, (c) => `Espace autorites : votre code est ${c}. Ne le donnez a personne. Pas vous ? Prevenez l'administrateur.`);
+    if (echec) return res.status(echec[0]).json({ erreur: echec[1] });
+    return res.json({ code_envoye: true, telephone: tel });
+  }
+  const echec = verifierCode(tel, code);
+  if (echec) return res.status(echec[0]).json({ erreur: echec[1], code: true });
+  db.prepare('DELETE FROM codes_sms WHERE telephone = ?').run(tel);
   const token = crypto.randomBytes(32).toString('base64url');
   db.prepare("DELETE FROM sessions WHERE expire_le <= datetime('now')").run();
-  db.prepare(`INSERT INTO sessions (token_hash, org_id, expire_le) VALUES (?, ?, datetime('now', '+${SESSION_HEURES} hours'))`)
-    .run(sha256(token).toString('hex'), o.id);
+  db.prepare(`INSERT INTO sessions (token_hash, org_id, agent, expire_le) VALUES (?, ?, ?, datetime('now', '+${SESSION_HEURES} hours'))`)
+    .run(sha256(token).toString('hex'), o.id, tel);
+  journal({ org: { ...o, agent: tel } }, 'connexion');
   res.cookie('session', token, { httpOnly: true, sameSite: 'strict', secure: req.secure, path: '/', maxAge: SESSION_HEURES * 3600e3 });
-  res.json(orgPublique(o));
+  res.json(orgPublique({ ...o, agent: tel }));
 });
 
 // Session courante (null si visiteur) : jamais d'erreur, pour ne pas polluer les pages publiques.

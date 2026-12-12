@@ -524,7 +524,7 @@ function segmente(legend, name, options, checked) {
 // ---------- Compte citoyen : identité vérifiée par SMS ----------
 let compteP;
 const monCompte = () => (compteP ??= api('/api/compte/moi').catch(() => { compteP = null; return null; }));
-const telLocal = (t) => t.replace(/^\+221/, '');
+const telLocal = (t) => t.replace(/^\+221(\d{2})(\d{3})(\d{2})(\d{2})$/, '$1 $2 $3 $4').replace(/^\+221/, '');
 
 // Connexion en deux étapes : numéro → code SMS (+ prénom et nom pour un nouveau compte).
 function blocConnexion(apres) {
@@ -1524,7 +1524,7 @@ async function vueAdmin() {
   // Organisations partenaires
   const acces = h('div', { 'aria-live': 'polite' });
   function montrerAcces(identifiant, motdepasse) {
-    const texte = `Plateforme Avis de recherche — accès autorités\n${location.origin}/#/pro\nIdentifiant : ${identifiant}\nMot de passe : ${motdepasse}`;
+    const texte = `Plateforme Avis de recherche — accès autorités\n${location.origin}/#/pro\nIdentifiant : ${identifiant}\nMot de passe : ${motdepasse}\nConnexion : code SMS envoyé au portable de l'agent.`;
     acces.replaceChildren(h('div', { class: 'secret' },
       h('h2', {}, '🔑 Accès à transmettre'),
       h('p', {}, 'Remettez ces accès en main propre ou par appel. Le mot de passe ne sera plus jamais affiché.'),
@@ -1537,8 +1537,16 @@ async function vueAdmin() {
     const liste = await api('/api/admin/organisations', opts('GET'));
     orgs.replaceChildren(...(liste.length ? liste.map((o) => h('div', { class: `zone-row${o.actif ? '' : ' inactive'}` },
       h('div', {}, h('strong', {}, `${ORGS[o.type][0]} ${o.nom}`),
-        h('p', { class: 'meta' }, `${o.identifiant} · ${o.zone}${o.rayon_km ? ` (${o.rayon_km} km)` : ''} · ${o.telephone}${o.actif ? '' : ' · DÉSACTIVÉE'}`)),
+        h('p', { class: 'meta' }, `${o.identifiant} · ${o.zone}${o.rayon_km ? ` (${o.rayon_km} km)` : ''} · ${o.telephone}${o.actif ? '' : ' · DÉSACTIVÉE'}`),
+        h('p', { class: 'meta' }, o.agents.length ? `📱 Agents : ${o.agents.map(telLocal).join(', ')}` : '⚠️ Aucun agent : connexion impossible')),
       h('div', { class: 'actions' },
+        h('button', { class: 'btn btn-ghost small', onclick: action(async () => {
+          const v = prompt(`Portables des agents de ${o.nom} (séparés par des virgules). Un numéro retiré perd l'accès immédiatement.`, o.agents.map(telLocal).join(', '));
+          if (v === null) return;
+          await api(`/api/admin/organisations/${o.id}`, opts('POST', { agents: v }));
+          toast('Agents enregistrés.');
+          chargerOrgs();
+        }) }, 'Agents'),
         h('button', { class: 'btn btn-ghost small', onclick: action(async () => {
           if (!confirm(`Générer un nouveau mot de passe pour ${o.nom} ? L'ancien ne marchera plus.`)) return;
           const r = await api(`/api/admin/organisations/${o.id}`, opts('POST', { reinitialiser: true }));
@@ -1565,6 +1573,8 @@ async function vueAdmin() {
         'Minuscules, chiffres, point, tiret.')),
     champ('Compétence', rayon),
     loc.el,
+    champ('Portables personnels des agents', h('textarea', { name: 'agents', required: true, rows: 2, placeholder: '77 000 00 01, 78 000 00 02' }),
+      'Chaque connexion exige un code SMS envoyé à l\'un de ces numéros. Vérifiez chaque agent.'),
     h('button', { class: 'btn btn-primary block', type: 'submit' }, 'Créer l\'accès'));
   majZone();
   form.addEventListener('submit', action(async (e) => {
@@ -1573,7 +1583,7 @@ async function vueAdmin() {
     const z = loc.valeur();
     if (rayon.value && (!z || !form.zone_org.value.trim())) { form.zone_org.focus(); throw new Error('Choisissez la zone de compétence.'); }
     const r = await api('/api/admin/organisations', opts('POST', {
-      nom: d.nom, type: d.type, telephone: d.telephone, identifiant: d.identifiant,
+      nom: d.nom, type: d.type, telephone: d.telephone, identifiant: d.identifiant, agents: d.agents,
       rayon: rayon.value || null, zone: z?.label, lat: z?.lat, lng: z?.lng,
     }));
     form.reset(); majZone();
@@ -1617,18 +1627,33 @@ function vueProConnexion() {
   setTitle('Espace autorités');
   const id = h('input', { name: 'identifiant', id: 'f-identifiant', required: true, autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false' });
   const mdp = h('input', { name: 'motdepasse', id: 'f-motdepasse', type: 'password', required: true, autocomplete: 'current-password' });
-  const btn = h('button', { class: 'btn btn-primary block', type: 'submit' }, 'Se connecter');
-  const form = h('form', { class: 'form' }, champ('Identifiant', id), champ('Mot de passe', mdp), btn);
+  // Second facteur : code SMS envoyé au portable personnel de l'agent.
+  const tel = h('input', { name: 'telephone', type: 'tel', required: true, autocomplete: 'tel', inputmode: 'tel', placeholder: '77 000 00 00' });
+  const code = h('input', { name: 'code', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 6, placeholder: '123456' });
+  const etapeCode = champ('Code reçu par SMS', code, 'Valable 10 minutes. Ne le donnez à personne.');
+  etapeCode.hidden = true; // pas « required » : un champ caché obligatoire bloquerait l'envoi
+  const btn = h('button', { class: 'btn btn-primary block', type: 'submit' }, 'Recevoir le code par SMS');
+  const form = h('form', { class: 'form' }, champ('Identifiant', id), champ('Mot de passe', mdp),
+    champ('Votre portable d\'agent', tel, 'Numéro personnel enregistré par l\'équipe de la plateforme.'), etapeCode, btn);
+  const recommencer = () => { etapeCode.hidden = true; btn.textContent = 'Recevoir le code par SMS'; };
+  for (const el of [id, mdp, tel]) el.addEventListener('input', recommencer);
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     btn.disabled = true;
     try {
-      await api('/api/pro/connexion', { method: 'POST', body: JSON.stringify({ identifiant: id.value, motdepasse: mdp.value }) });
-      vuePro();
+      const r = await api('/api/pro/connexion', { method: 'POST', body: JSON.stringify({
+        identifiant: id.value, motdepasse: mdp.value, telephone: tel.value, ...(!etapeCode.hidden && { code: code.value }) }) });
+      if (r.code_envoye) {
+        etapeCode.hidden = false;
+        btn.textContent = 'Se connecter';
+        toast(`Code envoyé au ${telLocal(r.telephone)}.`);
+        code.focus();
+      } else vuePro();
     } catch (err) {
       toast(err.message, 'error');
-      btn.disabled = false;
+      if (err.data?.agent) tel.focus();
     }
+    btn.disabled = false;
   });
   $main.replaceChildren(h('div', { class: 'container narrow' },
     h('h1', {}, '🏛 Espace autorités'),
@@ -1811,7 +1836,7 @@ async function vuePro() {
       h('div', {},
         h('p', { class: 'kicker' }, `${ORGS[org.type][0]} ${ORGS[org.type][1]}`),
         h('h1', {}, org.nom),
-        h('p', { class: 'meta' }, `Zone : ${org.zone}${org.rayon_km ? ` (${org.rayon_km} km)` : ''}`)),
+        h('p', { class: 'meta' }, `Zone : ${org.zone}${org.rayon_km ? ` (${org.rayon_km} km)` : ''} · Agent ${telLocal(org.agent || '')}`)),
       h('div', { class: 'actions' },
         h('a', { class: 'btn btn-primary', href: '#/nouveau' }, '＋ Avis officiel'),
         h('a', { class: 'btn btn-ghost', href: '#/alertes' }, '🔔 Alertes de ma zone'),

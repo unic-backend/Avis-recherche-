@@ -146,11 +146,22 @@ async function identifier(cookie, visage, extra) {
   return moi.id;
 }
 
+// Connexion autorités : mot de passe + code SMS envoyé au portable d'un agent enregistré.
+async function proConnexion(identifiant, motdepasse, telephone) {
+  smsRecus.length = 0;
+  const corps = { identifiant, motdepasse, telephone };
+  const r1 = await req('POST', '/api/pro/connexion', { body: corps });
+  assert.equal(r1.status, 200, JSON.stringify(r1.data));
+  const r2 = await req('POST', '/api/pro/connexion', { body: { ...corps, code: await code(r1.data.telephone) } });
+  assert.equal(r2.status, 200, JSON.stringify(r2.data));
+  return { Cookie: r2.headers.get('set-cookie').split(';')[0] };
+}
+let agentsCrees = 0;
 async function orgConnectee(org) {
-  const cree = await req('POST', '/api/admin/organisations', { body: org, headers: A });
-  assert.equal(cree.status, 201);
-  const r = await req('POST', '/api/pro/connexion', { body: { identifiant: org.identifiant, motdepasse: cree.data.motdepasse } });
-  return { Cookie: r.headers.get('set-cookie').split(';')[0] };
+  const agent = `77 600 ${String(++agentsCrees).padStart(2, '0')} 00`;
+  const cree = await req('POST', '/api/admin/organisations', { body: { agents: agent, ...org }, headers: A });
+  assert.equal(cree.status, 201, JSON.stringify(cree.data));
+  return proConnexion(org.identifiant, cree.data.motdepasse, agent);
 }
 
 before(async () => {
@@ -355,19 +366,37 @@ test('anti-abus : 3 alertes de zone par jour et par IP', async () => {
 
 test('autorités : création par l\'admin, connexion, session', async () => {
   const org = { nom: 'Commissariat de Médina', type: 'police', telephone: '33 800 00 00', identifiant: 'police.medina',
-    zone: 'Médina, Dakar', lat: 14.6805, lng: -17.45, rayon: 5 };
+    zone: 'Médina, Dakar', lat: 14.6805, lng: -17.45, rayon: 5, agents: '77 610 00 01, +221 78 610 00 02' };
   assert.equal((await req('POST', '/api/admin/organisations', { body: org })).status, 403, 'admin requis');
-  const bad = await req('POST', '/api/admin/organisations', { body: { ...org, type: 'armee', rayon: 7 }, headers: A });
-  assert.deepEqual(bad.data.champs.sort(), ['rayon', 'type']);
+  const bad = await req('POST', '/api/admin/organisations', { body: { ...org, type: 'armee', rayon: 7, agents: '77 610 00 01, +33 6 12 34 56 78' }, headers: A });
+  assert.deepEqual(bad.data.champs.sort(), ['agents', 'rayon', 'type']);
   const cree = await req('POST', '/api/admin/organisations', { body: org, headers: A });
   assert.equal(cree.status, 201);
   assert.ok(cree.data.motdepasse.length >= 16);
   assert.equal((await req('POST', '/api/admin/organisations', { body: org, headers: A })).status, 409);
 
-  assert.equal((await req('POST', '/api/pro/connexion', { body: { identifiant: 'police.medina', motdepasse: 'faux' } })).status, 401);
-  assert.equal((await req('POST', '/api/pro/connexion', { body: { identifiant: 'inconnu', motdepasse: 'x' } })).status, 401);
-  const ok = await req('POST', '/api/pro/connexion', { body: { identifiant: 'POLICE.medina ', motdepasse: cree.data.motdepasse } });
+  const mdp = cree.data.motdepasse;
+  const connexion = (body) => req('POST', '/api/pro/connexion', { body });
+  assert.equal((await connexion({ identifiant: 'police.medina', motdepasse: 'faux', telephone: '77 610 00 01' })).status, 401);
+  assert.equal((await connexion({ identifiant: 'inconnu', motdepasse: 'x' })).status, 401);
+  // Second facteur : le mot de passe seul ne suffit pas ; seuls les portables enregistrés reçoivent un code.
+  const sansTel = await connexion({ identifiant: 'police.medina', motdepasse: mdp });
+  assert.equal(sansTel.status, 400);
+  assert.equal(sansTel.headers.get('set-cookie'), null);
+  assert.equal((await connexion({ identifiant: 'police.medina', motdepasse: mdp, telephone: '77 699 99 99' })).status, 403, 'numéro inconnu');
+  smsRecus.length = 0;
+  const etape1 = await connexion({ identifiant: 'POLICE.medina ', motdepasse: mdp, telephone: '78 610 00 02' });
+  assert.deepEqual(etape1.data, { code_envoye: true, telephone: '+221786100002' });
+  assert.equal(etape1.headers.get('set-cookie'), null, 'pas de session avant le code');
+  assert.match(smsRecus.at(-1), /Espace autorites/);
+  const faux = await connexion({ identifiant: 'police.medina', motdepasse: mdp, telephone: '78 610 00 02', code: '000000' });
+  assert.equal(faux.status, 400);
+  const bonCode = await code('+221786100002');
+  assert.equal((await connexion({ identifiant: 'police.medina', motdepasse: mdp, telephone: '77 610 00 01', code: bonCode })).status, 400,
+    'code lié au portable qui l\'a reçu');
+  const ok = await connexion({ identifiant: 'police.medina', motdepasse: mdp, telephone: '78 610 00 02', code: bonCode });
   assert.equal(ok.status, 200);
+  assert.equal(ok.data.agent, '+221786100002');
   const cookie = ok.headers.get('set-cookie');
   assert.match(cookie, /HttpOnly/i);
   assert.match(cookie, /SameSite=Strict/i);
@@ -375,6 +404,17 @@ test('autorités : création par l\'admin, connexion, session', async () => {
   globalThis.policeId = cree.data.id;
   assert.equal((await req('GET', '/api/pro/moi')).data, null);
   assert.equal((await req('GET', '/api/pro/moi', { headers: { Cookie: policeCookie } })).data.nom, 'Commissariat de Médina');
+
+  // Journal nominatif ; agent retiré par l'admin : sa session est coupée immédiatement.
+  const journal = (await req('GET', '/api/admin/journal', { headers: A })).data;
+  assert.ok(journal.some((j) => j.action === 'connexion' && j.acteur.endsWith('Commissariat de Médina · +221786100002')));
+  assert.ok(journal.some((j) => j.action === 'connexion_refusee' && j.acteur.endsWith('· +221776999999')));
+  assert.equal((await req('POST', `/api/admin/organisations/${policeId}`, { body: { agents: '+33 6 12 34 56 78' }, headers: A })).status, 400);
+  const autre = await proConnexion('police.medina', mdp, '77 610 00 01');
+  assert.equal((await req('POST', `/api/admin/organisations/${policeId}`, { body: { agents: '77 610 00 01' }, headers: A })).status, 200);
+  assert.equal((await req('GET', '/api/pro/moi', { headers: { Cookie: policeCookie } })).data, null, 'agent retiré déconnecté');
+  assert.equal((await req('GET', '/api/pro/moi', { headers: autre })).data.agent, '+221776100001', 'autre agent toujours connecté');
+  globalThis.policeCookie = autre.Cookie;
 });
 
 test('autorités : tableau de bord limité à la zone, disparitions en premier', async () => {
