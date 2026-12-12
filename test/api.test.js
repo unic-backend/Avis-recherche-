@@ -1025,6 +1025,29 @@ test('autorités : plafond de consultations sensibles par agent, alerte aux admi
   assert.ok(journal.some((j) => j.action === 'plafond_leve' && j.acteur === 'admin +221775550099'));
 });
 
+test('transparence : le citoyen voit qui a consulté son dossier, sans numéro d\'agent', async () => {
+  assert.equal((await req('GET', '/api/compte/acces')).status, 401);
+  const acces = (await req('GET', '/api/compte/acces', { headers: { Cookie: COMPTE } })).data;
+  const ligne = (nom, quoi) => acces.find((a) => a.nom === nom && a.quoi.includes(quoi));
+  assert.equal(ligne('Brigade de Ouakam', 'consulté votre dossier')?.type, 'gendarmerie');
+  assert.ok(ligne('Brigade de Ouakam', 'photos') === undefined, 'aucune photo vue par cette brigade');
+  assert.ok(ligne('Équipe de la plateforme', 'validé votre identité'));
+  assert.ok(ligne('Smile ID (prestataire)', 'reçu votre pièce'));
+  assert.equal(acces.filter((a) => a.nom === 'Brigade de Ouakam' && a.quoi.includes('consulté')).length, 1, 'regroupé par 10 min');
+  assert.ok(acces.every((a) => ['Brigade de Ouakam', 'Équipe de la plateforme', 'Smile ID (prestataire)'].includes(a.nom)), 'seulement ce dossier');
+  assert.ok(!JSON.stringify(acces).includes('+221'), 'jamais le numéro de l\'agent');
+  assert.ok(acces.every((a, i) => i === 0 || acces[i - 1].quand >= a.quand), 'plus récentes d\'abord');
+
+  // Consultation contestée : journalisée, administrateurs prévenus.
+  const c = ligne('Brigade de Ouakam', 'consulté');
+  assert.equal((await req('POST', '/api/compte/acces/signalement', { body: { nom: c.nom }, headers: { Cookie: COMPTE } })).status, 400);
+  smsRecus.length = 0;
+  assert.equal((await req('POST', '/api/compte/acces/signalement', { body: c, headers: { Cookie: COMPTE } })).status, 200);
+  for (let i = 0; i < 50 && !smsRecus.length; i++) await attendre(20);
+  assert.ok(smsRecus.some((l) => l.includes('+221775550099') && l.includes('consultation anormale')));
+  assert.ok((await req('GET', '/api/admin/journal', { headers: A })).data.some((j) => j.action === 'acces_conteste' && j.detail.startsWith('Brigade de Ouakam')));
+});
+
 test('limite anti-spam des publications', async () => {
   let r;
   for (let i = 0; i < 102; i++) r = await req('POST', '/api/avis', { body: avisValide() });

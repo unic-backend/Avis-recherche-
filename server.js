@@ -950,6 +950,53 @@ app.post('/api/compte/deconnexion', (req, res) => {
   res.clearCookie('compte', { path: '/' }).json({ ok: true });
 });
 
+// Transparence : le citoyen voit qui a consulté son dossier d'identité. Organisation et date seulement,
+// jamais le numéro de l'agent (sécurité des agents).
+const ACCES_IDENTITE = {
+  consultation_identite: 'a consulté votre dossier d\'identité',
+  image_identite: 'a vu les photos de votre dossier',
+  consultation_identites: 'a ouvert votre dossier pour le vérifier',
+  identite_verifiee: 'a validé votre identité',
+  identite_refusee: 'a refusé votre identité',
+};
+app.get('/api/compte/acces', (req, res) => {
+  if (!req.user) return res.status(401).json({ erreur: 'Connexion requise.', connexion: true });
+  const c = `compte:${req.user.id}`;
+  const actions = Object.keys(ACCES_IDENTITE);
+  // detail : « compte:5 », « compte:5 · … » ou une liste « compte:1, compte:5 ».
+  const lignes = db.prepare(`SELECT acteur, action, cree_le FROM journal WHERE action IN (${actions.map(() => '?').join(', ')})
+    AND (detail LIKE ? OR ', ' || detail || ',' LIKE ?) ORDER BY id DESC LIMIT 500`).all(...actions, `${c} · %`, `%, ${c},%`);
+  const orgs = new Map(db.prepare('SELECT id, nom, type FROM organisations').all().map((o) => [o.id, o]));
+  const acces = [];
+  const vus = new Set();
+  for (const l of lignes) {
+    const m = /^org:(\d+) /.exec(l.acteur);
+    const o = m && orgs.get(Number(m[1]));
+    const qui = o ? { type: o.type, nom: o.nom } : l.acteur.startsWith('admin') ? { type: 'plateforme', nom: 'Équipe de la plateforme' } : null;
+    const cle = qui && `${qui.nom}|${l.action}|${l.cree_le.slice(0, 15)}`; // une ligne par organisation, action et 10 min
+    if (!qui || vus.has(cle)) continue;
+    vus.add(cle);
+    acces.push({ quand: l.cree_le, ...qui, quoi: ACCES_IDENTITE[l.action] });
+  }
+  const s = lireSmile(stmtIdentiteComplete.get(req.user.id));
+  if (s?.envoye_le) {
+    acces.push({ quand: s.envoye_le.slice(0, 19).replace('T', ' '), type: 'prestataire', nom: 'Smile ID (prestataire)', quoi: 'a reçu votre pièce et votre selfie pour contrôle' });
+  }
+  res.json(acces.sort((x, y) => (x.quand < y.quand ? 1 : -1)).slice(0, 100));
+});
+
+// Consultation jugée anormale par le citoyen : journalisée, administrateurs prévenus par SMS.
+const quotaContestations = quota(3, 24 * 60 * 60 * 1000);
+app.post('/api/compte/acces/signalement', (req, res) => {
+  if (!req.user) return res.status(401).json({ erreur: 'Connexion requise.', connexion: true });
+  const champs = ['nom', 'quoi', 'quand'].map((k) => texte(req.body?.[k], { min: 1, max: 120 }));
+  if (champs.some((v) => !v)) return res.status(400).json({ erreur: 'Consultation invalide.' });
+  if (!quotaContestations(req.user.id)) return res.status(429).json({ erreur: 'Trois signalements par jour au maximum. Appelez l\'équipe de la plateforme.' });
+  journal(req, 'acces_conteste', null, champs.join(' · '));
+  alerterAdmins(`Avis de recherche : le compte ${req.user.id} signale une consultation anormale de son dossier (${champs[0]}, ${champs[2]}). Verifiez le journal.`);
+  res.json({ ok: true });
+});
+
 app.get('/api/compte/avis', (req, res) => {
   if (!req.user) return res.status(401).json({ erreur: 'Connexion requise.' });
   res.json(db.prepare(`SELECT ${ALL_COLS}, masque FROM avis WHERE user_id = ? ORDER BY avis.cree_le DESC LIMIT 200`).all(req.user.id));

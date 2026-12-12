@@ -135,6 +135,9 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
   ne suffit pas. Chaque connexion et chaque action portent le numéro de l'agent ; un agent retiré est déconnecté
   immédiatement. Organisation sans agent : connexion impossible (ajouter les agents après la mise à jour ;
   les sessions ouvertes avant sont fermées).
+- **Transparence pour le citoyen** (`/#/identite`) : liste de qui a consulté son dossier (organisation, date et
+  heure, action ; jamais le numéro de l'agent), y compris l'équipe de la plateforme et Smile ID. Bouton « Signaler »
+  : consultation contestée journalisée et SMS aux `ADMIN_TELEPHONES` (3 par jour et par compte).
 - **Surveillance des autorités** : plafond par agent sur 24 h (dossiers d'identité, avis confidentiels, recherches
   par visage), compté dans le journal. Un dossier rouvert ne compte qu'une fois ; les images d'une pièce ne sont
   servies que pour un dossier ouvert. Plafond atteint : accès bloqué, SMS aux `ADMIN_TELEPHONES`, agent en rouge

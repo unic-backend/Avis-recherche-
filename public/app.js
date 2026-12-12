@@ -1022,6 +1022,31 @@ function blocSmile(s) {
     h('p', { class: 'help' }, 'Comparez le nom et le numéro lus avec ceux déclarés. Avis consultatif : la décision vous revient.'));
 }
 
+// Transparence : qui a consulté mon dossier d'identité (organisation et date, jamais le nom de l'agent).
+const dateHeureFr = (d) => new Date(d.replace(' ', 'T') + 'Z').toLocaleString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+const ICONES_ACCES = { plateforme: '🛠️', prestataire: '🔐' };
+function blocAcces() {
+  const liste = h('div', {}, h('div', { class: 'card skeleton' }));
+  const signaler = (a) => async (e) => {
+    if (!confirm(`Signaler cette consultation comme anormale ?\n${a.nom} ${a.quoi}, le ${dateHeureFr(a.quand)}.`)) return;
+    e.target.disabled = true;
+    try {
+      await api('/api/compte/acces/signalement', { method: 'POST', body: JSON.stringify({ nom: a.nom, quoi: a.quoi, quand: a.quand }) });
+      toast('Signalement envoyé à l\'équipe de la plateforme.');
+      e.target.textContent = 'Signalé';
+    } catch (err) { toast(err.message, 'error'); e.target.disabled = false; }
+  };
+  api('/api/compte/acces').then((acces) => liste.replaceChildren(acces.length
+    ? h('ul', { class: 'journal-liste' }, acces.map((a) => h('li', {},
+      h('span', { class: 'meta' }, dateHeureFr(a.quand)), ` ${ORGS[a.type]?.[0] || ICONES_ACCES[a.type] || '🏛'} `, h('strong', {}, a.nom), ` ${a.quoi} `,
+      h('button', { class: 'link', type: 'button', onclick: signaler(a) }, 'Signaler'))))
+    : h('p', { class: 'help' }, 'Personne n\'a encore consulté votre dossier.')))
+    .catch((e) => liste.replaceChildren(h('p', { class: 'help' }, e.message)));
+  return h('section', {}, h('h2', { class: 'section-title' }, '🔍 Qui a consulté mon dossier'),
+    h('p', { class: 'help' }, 'Chaque consultation est enregistrée. Une consultation vous semble anormale ? Signalez-la : l\'équipe de la plateforme est prévenue.'),
+    liste);
+}
+
 // L'adresse affichée suit la vue : le lien « Publier un avis » fonctionne ensuite.
 function allerIdentite() {
   history.replaceState(null, '', '#/identite');
@@ -1041,15 +1066,15 @@ async function vueIdentite() {
   if (!compte) return page.append(blocConnexion(() => vueIdentite()));
   if (compte.identite === 'verifie') {
     return page.append(h('div', { class: 'notice ok' }, h('strong', {}, `✅ Identité vérifiée : ${compte.nom}`),
-      h('p', {}, h('a', { class: 'btn btn-primary', href: '#/nouveau' }, 'Publier un avis'))));
+      h('p', {}, h('a', { class: 'btn btn-primary', href: '#/nouveau' }, 'Publier un avis'))), blocAcces());
   }
   if (compte.identite === 'en_attente') {
     return page.append(h('div', { class: 'notice attente' }, h('strong', {}, '⏳ Vérification en cours (24 h au plus)'),
       h('p', {}, 'Vous pouvez déjà publier : vos avis seront mis en ligne dès la validation. Disparition urgente ? Appelez le 17 : la police peut publier immédiatement.'),
-      h('p', {}, h('a', { class: 'btn btn-primary', href: '#/nouveau' }, 'Préparer un avis'))));
+      h('p', {}, h('a', { class: 'btn btn-primary', href: '#/nouveau' }, 'Préparer un avis'))), blocAcces());
   }
   if (compte.identite === 'refuse') {
-    page.append(h('div', { class: 'notice danger' }, h('strong', {}, 'Vérification refusée'), h('p', {}, `Motif : ${compte.identite_motif}. Vous pouvez recommencer.`)));
+    page.append(h('div', { class: 'notice danger' }, h('strong', {}, 'Vérification refusée'), h('p', {}, `Motif : ${compte.identite_motif}. Vous pouvez recommencer.`)), blocAcces());
   }
   page.append(h('p', { class: 'help' }, 'Vous avez trouvé un enfant ou une personne égarée ? Pas besoin de vérification : ', h('a', { href: '#/visage' }, 'signalez-la ici'), '.'));
 
