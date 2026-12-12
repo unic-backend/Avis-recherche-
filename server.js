@@ -7,6 +7,7 @@ const { DatabaseSync } = require('node:sqlite');
 const webpush = require('web-push');
 const vision = require('./vision');
 const sms = require('./sms');
+const smile = require('./smile');
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -235,6 +236,10 @@ for (const [nom, def] of [['protege', 'INTEGER NOT NULL DEFAULT 0'], ['lat', 'RE
   ['reference_plainte', 'TEXT'], ['lien', 'TEXT'], ['verifie', 'INTEGER NOT NULL DEFAULT 1'],
   ['a_confirmer', 'INTEGER NOT NULL DEFAULT 0'], ['visage', 'INTEGER']]) {
   if (!colonnes.has(nom)) db.exec(`ALTER TABLE avis ADD COLUMN ${nom} ${def}`);
+}
+// Résultat Smile ID, chiffré (nom, naissance, numéro lus sur la pièce).
+for (const table of ['identites', 'identites_archives']) {
+  if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === 'smile')) db.exec(`ALTER TABLE ${table} ADD COLUMN smile BLOB`);
 }
 // Anciennes bases : les contraintes CHECK (catégories, situations) ne s'élargissent qu'en reconstruisant la table.
 {
@@ -787,7 +792,8 @@ const INDICATIFS_SMS = (process.env.SMS_INDICATIFS || '+221').split(',').map((x)
 const stmtIdentite = db.prepare('SELECT statut, motif FROM identites WHERE user_id = ?');
 const comptePublic = (u) => {
   const i = stmtIdentite.get(u.id);
-  return { id: u.id, nom: u.nom, telephone: u.telephone, identite: i?.statut || null, identite_motif: i?.statut === 'refuse' ? i.motif : null };
+  return { id: u.id, nom: u.nom, telephone: u.telephone, identite: i?.statut || null, identite_motif: i?.statut === 'refuse' ? i.motif : null,
+    verification_externe: smile.actif ? 'Smile ID' : null };
 };
 
 app.post('/api/compte/code', limiteur(10, 60 * 60 * 1000), async (req, res) => {
@@ -880,7 +886,43 @@ function lireIdentite(userId) {
   if (!r) return null;
   return { user_id: r.user_id, statut: r.statut, motif: r.motif, soumis_le: r.soumis_le, decide_le: r.decide_le, decide_par: r.decide_par,
     donnees: JSON.parse(dechiffrer(r.donnees).toString('utf8')), controles: JSON.parse(r.controles),
-    images: Object.keys(JSON.parse(r.fichiers)) };
+    images: Object.keys(JSON.parse(r.fichiers)), smile: lireSmile(r) };
+}
+
+// ---------- Smile ID (contrôle externe de la pièce, consultatif) ----------
+const lireSmile = (r) => (r?.smile ? JSON.parse(dechiffrer(r.smile).toString('utf8')) : null);
+
+// N'écrit que si le dossier attend encore ce travail : un dossier renvoyé entre-temps n'est pas écrasé.
+function majSmile(userId, jobId, maj) {
+  const s = lireSmile(stmtIdentiteComplete.get(userId));
+  const champs = s?.job_id === jobId && maj(s);
+  if (champs) db.prepare('UPDATE identites SET smile = ? WHERE user_id = ?').run(chiffrer(Buffer.from(JSON.stringify({ ...s, ...champs }))), userId);
+}
+
+function envoyerSmile(userId, images) {
+  const jobId = crypto.randomBytes(16).toString('hex');
+  db.prepare('UPDATE identites SET smile = ? WHERE user_id = ?')
+    .run(chiffrer(Buffer.from(JSON.stringify({ job_id: jobId, statut: 'envoi', envoye_le: new Date().toISOString() }))), userId);
+  smile.soumettre(String(userId), jobId, images)
+    .then(() => majSmile(userId, jobId, (s) => s.statut === 'envoi' && { statut: 'envoye' }))
+    .catch((e) => {
+      console.error('smile :', e.message);
+      majSmile(userId, jobId, (s) => s.statut === 'envoi' && { statut: 'erreur', erreur: String(e.message).slice(0, 200) });
+    });
+}
+
+async function actualiserSmile(userId, jobId) {
+  const r = await smile.resultat(String(userId), jobId);
+  if (r) majSmile(userId, jobId, () => r);
+}
+
+// Au démarrage : un résultat arrivé pendant un arrêt est relu ; un envoi coupé par l'arrêt est signalé.
+function reprendreSmile() {
+  for (const { user_id: id } of db.prepare(`SELECT user_id FROM identites WHERE statut = 'en_attente' AND smile IS NOT NULL`).all()) {
+    const s = lireSmile(stmtIdentiteComplete.get(id));
+    if (s.statut === 'envoye') actualiserSmile(id, s.job_id).catch((e) => console.error('smile :', e.message));
+    if (s.statut === 'envoi') majSmile(id, s.job_id, () => ({ statut: 'erreur', erreur: 'Envoi interrompu par un redémarrage.' }));
+  }
 }
 
 function imageIdentite(userId, cle) {
@@ -1001,14 +1043,27 @@ app.post('/api/identite', limiteur(30, 24 * 60 * 60 * 1000), async (req, res) =>
   }
   const donnees = { ...champs, consentement: undefined, telephone: req.user.telephone, ip: req.ip, navigateur: String(req.get('user-agent') || '').slice(0, 200) };
   if (avant) {
-    db.prepare(`INSERT INTO identites_archives (user_id, statut, donnees, fichiers, controles, motif, soumis_le, decide_le, decide_par)
-      SELECT user_id, statut, donnees, fichiers, controles, motif, soumis_le, decide_le, decide_par FROM identites WHERE user_id = ?`).run(req.user.id);
+    db.prepare(`INSERT INTO identites_archives (user_id, statut, donnees, fichiers, controles, motif, soumis_le, decide_le, decide_par, smile)
+      SELECT user_id, statut, donnees, fichiers, controles, motif, soumis_le, decide_le, decide_par, smile FROM identites WHERE user_id = ?`).run(req.user.id);
   }
   db.prepare(`INSERT OR REPLACE INTO identites (user_id, statut, donnees, piece_hash, fichiers, controles) VALUES (?, 'en_attente', ?, ?, ?, ?)`)
     .run(req.user.id, chiffrer(Buffer.from(JSON.stringify(donnees))), pieceHash, JSON.stringify(fichiers), JSON.stringify(controles));
   db.prepare('INSERT OR REPLACE INTO visages_comptes (user_id, descripteur) VALUES (?, ?)').run(req.user.id, vision.versBlob(selfie.descripteur));
+  if (smile.actif) envoyerSmile(req.user.id, images);
   journal(req, 'identite_soumise', null, `${A.length} alerte(s)`);
   res.status(201).json({ statut: 'en_attente' });
+});
+
+// Smile ID prévient quand le résultat est prêt. Sa signature ne couvre que la date, pas le contenu :
+// le résultat n'est donc pas pris dans la requête mais relu directement chez Smile ID.
+app.post('/api/smile/resultat', limiteur(600, 60 * 60 * 1000), async (req, res) => {
+  const b = req.body || {};
+  if (!smile.actif || !smile.signatureValide(b.timestamp, b.signature)) return res.status(401).json({ erreur: 'Signature invalide.' });
+  const userId = Number(b.PartnerParams?.user_id) || 0;
+  const s = lireSmile(stmtIdentiteComplete.get(userId));
+  if (!s || s.job_id !== b.PartnerParams?.job_id) return res.status(404).json({ erreur: 'Travail inconnu.' });
+  try { await actualiserSmile(userId, s.job_id); } catch (e) { console.error('smile :', e.message); }
+  res.json({ ok: true });
 });
 
 // ---------- Recherche par visage pour les citoyens identifiés ----------
@@ -1798,6 +1853,8 @@ const server = app.listen(PORT, () => {
   console.log(`Avis de recherche → http://localhost:${PORT}`);
   if (!process.env.IDENTITE_KEY) console.warn('⚠️ IDENTITE_KEY non définie : clé de chiffrement des pièces d\'identité stockée avec les données (DATA_DIR).');
   if (!sms.configure()) console.warn('⚠️ SMS_PROVIDER non configuré : aucun compte citoyen ne peut être créé.');
+  if (smile.partiel) console.warn('⚠️ Smile ID désactivé : SMILE_PARTNER_ID, SMILE_API_KEY et SMILE_CALLBACK_URL sont tous nécessaires.');
+  if (smile.actif) reprendreSmile();
   // Charge le modèle de vision dès le démarrage : la première recherche par photo reste rapide.
   vision.prechauffer().then(reindexerVisages).catch((err) => console.error('vision indisponible :', err.message));
 });

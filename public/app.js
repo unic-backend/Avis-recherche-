@@ -998,7 +998,28 @@ function blocIdentite(i, srcImage) {
       h('strong', {}, c.alertes.length ? 'Points à contrôler' : '✓ Contrôles automatiques sans alerte'),
       c.alertes.length ? h('ul', {}, c.alertes.map((x) => h('li', {}, x))) : null,
       h('p', { class: 'help' }, `Distances de visage (0 = identique, ≥ 0,6 = personnes différentes) : selfie/pièce ${c.selfie_piece ?? '—'} · `
-        + `selfie/tête tournée ${c.selfie_profil ?? '—'} · selfie/photo avec la pièce ${c.selfie_tenue ?? '—'}. Un indice, pas une preuve : regardez les photos.`)));
+        + `selfie/tête tournée ${c.selfie_profil ?? '—'} · selfie/photo avec la pièce ${c.selfie_tenue ?? '—'}. Un indice, pas une preuve : regardez les photos.`)),
+    blocSmile(i.smile));
+}
+
+const SMILE_STATUTS = {
+  envoi: '⏳ Envoi à Smile ID…', envoye: '⏳ Contrôle en cours chez Smile ID', erreur: '⚠️ Smile ID n\'a pas pu contrôler la pièce',
+  ok: '✓ Pièce validée par Smile ID', a_examiner: '❌ Smile ID n\'a pas validé la pièce',
+};
+function blocSmile(s) {
+  if (!s) return null;
+  const expiree = Date.parse(s.expiration) < Date.now();
+  const lus = [['Nom lu', s.nom], ['Naissance lue', s.naissance], ['N° lu', s.numero], ['Expire le', s.expiration],
+    ['Document', [s.piece, s.pays].filter(Boolean).join(' · ')]].filter(([, v]) => v);
+  const ton = s.statut === 'a_examiner' || expiree ? 'danger' : s.statut === 'ok' ? 'ok' : 'attente';
+  return h('div', { class: `notice ${ton}` },
+    h('strong', {}, SMILE_STATUTS[s.statut] || s.statut),
+    s.code ? h('p', {}, `Code ${s.code}${s.texte ? ` : ${s.texte}` : ''}`) : null,
+    s.erreur ? h('p', { class: 'help' }, s.erreur) : null,
+    expiree ? h('p', {}, '❌ Pièce expirée.') : null,
+    lus.length ? h('dl', { class: 'facts' }, lus.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))) : null,
+    Object.keys(s.actions || {}).length ? h('ul', { class: 'help' }, Object.entries(s.actions).map(([k, v]) => h('li', {}, `${k.replace(/_/g, ' ')} : ${v}`))) : null,
+    h('p', { class: 'help' }, 'Comparez le nom et le numéro lus avec ceux déclarés. Avis consultatif : la décision vous revient.'));
 }
 
 // L'adresse affichée suit la vue : le lien « Publier un avis » fonctionne ensuite.
@@ -1055,6 +1076,7 @@ async function vueIdentite() {
     h('div', { class: 'visage-slots trois' }, slots.selfie.el, slots.profil.el, slots.tenue.el),
     h('label', { class: 'consent' }, consent, h('span', {},
       'J\'accepte que ces données soient conservées chiffrées comme garantie et transmises aux autorités en cas d\'enquête. '
+      + (compte.verification_externe ? `Ma pièce et mon selfie sont aussi contrôlés par ${compte.verification_externe}, prestataire de vérification d'identité. ` : '')
       + 'Une fausse déclaration ou un faux avis expose à des poursuites.')),
     envoyer);
   form.addEventListener('submit', async (e) => {

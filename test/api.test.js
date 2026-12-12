@@ -24,6 +24,28 @@ const pushSrv = https.createServer({
   rs.writeHead(rq.url === '/push/disparu' ? 410 : 201).end();
 });
 
+// Faux Smile ID (HTTPS local) : vérifie les signatures, garde les envois, répond au statut avec le verdict du test.
+const { Signature } = require('smile-identity-core');
+const SMILE = new Signature('1234', 'cle-smile-test');
+const smileEnvois = new Map(); // job_id → { prep, zip }
+let smileVerdict = { ResultCode: '0810', ResultText: 'Document Verified' };
+const smileSrv = https.createServer({
+  key: fs.readFileSync(path.join(__dirname, 'fixtures', 'push-test.key')),
+  cert: fs.readFileSync(path.join(__dirname, 'fixtures', 'push-test.crt')),
+}, async (rq, rs) => {
+  const corps = Buffer.concat(await rq.toArray());
+  const json = (code, d) => rs.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(d));
+  if (rq.url.startsWith('/zip/')) { smileEnvois.get(rq.url.slice(5)).zip = corps; return rs.writeHead(200).end(); }
+  const d = JSON.parse(corps);
+  if (!SMILE.confirm_signature(d.timestamp, d.signature)) return json(401, {});
+  if (rq.url === '/v1/upload') {
+    smileEnvois.set(d.partner_params.job_id, { prep: d });
+    return json(200, { upload_url: `https://127.0.0.1:${smileSrv.address().port}/zip/${d.partner_params.job_id}`, smile_job_id: '0000000042' });
+  }
+  if (rq.url === '/v1/job_status') return json(200, { job_complete: true, result: smileVerdict, ...SMILE.generate_signature() });
+  json(404, {});
+});
+
 function abonnement(nom) {
   const ecdh = crypto.createECDH('prime256v1');
   ecdh.generateKeys();
@@ -133,10 +155,13 @@ async function orgConnectee(org) {
 
 before(async () => {
   await new Promise((ok) => pushSrv.listen(0, '127.0.0.1', ok));
+  await new Promise((ok) => smileSrv.listen(0, '127.0.0.1', ok));
   srv = spawn(process.execPath, ['--no-warnings', path.join(__dirname, '..', 'server.js')], {
     env: {
       ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 100, PUBLICATIONS_PAR_JOUR: 1000, SMS_PROVIDER: 'console',
-      PUSH_HOSTS: '127.0.0.1', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: '', https_proxy: '',
+      PUSH_HOSTS: '127.0.0.1', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: '', https_proxy: '', NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1',
+      SMILE_PARTNER_ID: '1234', SMILE_API_KEY: 'cle-smile-test', SMILE_CALLBACK_URL: `${BASE}/api/smile/resultat`,
+      SMILE_SERVEUR: `https://127.0.0.1:${smileSrv.address().port}/v1`,
     },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -154,6 +179,7 @@ before(async () => {
 after(() => {
   srv.kill('SIGTERM');
   pushSrv.close();
+  smileSrv.close();
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
 });
 
@@ -845,6 +871,50 @@ test('identité vérifiée obligatoire pour publier (pièce, selfies, adresse)',
   for (const action of ['identite_soumise', 'piece_deja_utilisee', 'identite_refusee', 'consultation_identite', 'image_identite', 'identite_verifiee']) {
     assert.ok(j.includes(action), action);
   }
+});
+
+test('Smile ID : pièce contrôlée par le prestataire, résultat relu chez Smile ID', async () => {
+  const cookie = await connecter('77 555 00 60');
+  assert.equal((await req('GET', '/api/compte/moi', { headers: { Cookie: cookie } })).data.verification_externe, 'Smile ID');
+  const id = await identifier(cookie, 'c', { piece_numero: '3 456 1988 77777' });
+
+  // Envoi signé : vérification de document, Sénégal, selfie + recto + verso.
+  const dossier = async () => (await req('GET', '/api/admin/identites', { headers: A })).data.find((i) => i.user_id === id).smile;
+  const recu = () => [...smileEnvois.values()].find((e) => e.prep.partner_params.user_id === String(id) && e.zip);
+  for (let i = 0; i < 100 && !recu(); i++) await attendre(50);
+  let s;
+  for (let i = 0; i < 10 && (s = await dossier()).statut === 'envoi'; i++) await attendre(100);
+  assert.equal(s.statut, 'envoye', JSON.stringify(s));
+  const { prep, zip } = smileEnvois.get(s.job_id);
+  assert.equal(prep.partner_params.user_id, String(id));
+  assert.equal(prep.partner_params.job_type, 6);
+  assert.equal(prep.country, 'SN');
+  assert.equal(prep.callback_url, `${BASE}/api/smile/resultat`);
+  assert.equal(zip.subarray(0, 2).toString(), 'PK');
+  for (const t of [2, 3, 7]) assert.ok(zip.includes(`"image_type_id":${t}`), `image ${t} envoyée`);
+
+  // Rappel : signature fausse ou travail inconnu refusés.
+  const rappel = (b) => req('POST', '/api/smile/resultat', { body: b, anonyme: true });
+  const pp = { user_id: String(id), job_id: s.job_id, job_type: 6 };
+  assert.equal((await rappel({ PartnerParams: pp, timestamp: new Date().toISOString(), signature: 'faux' })).status, 401);
+  assert.equal((await rappel({ PartnerParams: { ...pp, job_id: 'autre' }, ...SMILE.generate_signature() })).status, 404);
+
+  // Le contenu du rappel n'est pas cru (la signature ne couvre que la date) : le verdict est relu chez Smile ID.
+  smileVerdict = { ResultCode: '0811', ResultText: 'No Face Match', FullName: 'NOM LU PAR SMILE', ExpirationDate: '2020-01-01',
+    Actions: { Verify_Document: 'Passed', Selfie_To_ID_Card_Compare: 'Failed' } };
+  assert.equal((await rappel({ PartnerParams: pp, ResultCode: '0810', ResultText: 'Document Verified', ...SMILE.generate_signature() })).status, 200);
+  s = await dossier();
+  assert.equal(s.statut, 'a_examiner');
+  assert.equal(s.code, '0811');
+  assert.equal(s.nom, 'NOM LU PAR SMILE');
+  assert.equal(s.expiration, '2020-01-01');
+  assert.equal(s.actions.Selfie_To_ID_Card_Compare, 'Failed');
+  // Résultat chiffré au repos (base et journal SQLite).
+  for (const f of fs.readdirSync(DATA_DIR).map((n) => path.join(DATA_DIR, n)).filter((p) => fs.statSync(p).isFile())) {
+    assert.ok(!fs.readFileSync(f).includes('NOM LU PAR SMILE'), `en clair dans ${f}`);
+  }
+  smileVerdict = { ResultCode: '0810', ResultText: 'Document Verified' };
+  assert.equal((await req('POST', `/api/admin/identites/${id}`, { body: { decision: 'refuse', motif: 'Pièce expirée' }, headers: A })).status, 200);
 });
 
 test('limite anti-spam des publications', async () => {

@@ -25,6 +25,7 @@
     "@vladmandic/face-api": "1.7.15",
     "express": "^5.3.0",
     "jpeg-js": "^0.4.4",
+    "smile-identity-core": "3.2.1",
     "web-push": "^3.6.7"
   },
   "private": true,

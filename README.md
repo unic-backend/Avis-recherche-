@@ -64,6 +64,11 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 | `SMS_MAX_JOUR` | `3000` | Plafond global de SMS par jour (protège la facture) |
 | `IDENTITE_KEY` | générée dans `DATA_DIR/identite.key` | Clé de chiffrement des pièces d'identité : **à fournir et sauvegarder à part** |
 | `VISAGE_RECHERCHES_JOUR` | `10` | Recherches par visage par jour et par compte citoyen |
+| `SMILE_PARTNER_ID` / `SMILE_API_KEY` | — | Smile ID (contrôle externe des pièces). Les deux + `SMILE_CALLBACK_URL` pour l'activer |
+| `SMILE_CALLBACK_URL` | — | Adresse publique HTTPS du rappel : `https://votre-site/api/smile/resultat` |
+| `SMILE_SERVEUR` | `0` | `0` = bac à sable Smile ID, `1` = production |
+| `SMILE_PAYS` | `SN` | Pays des pièces envoyées à Smile ID |
+| `SMILE_CODES_OK` | `0810` | Codes résultat Smile ID affichés « Pièce validée » (à confirmer avec Smile ID) |
 
 ## Production
 
@@ -101,6 +106,13 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
   jamais servies publiquement ; chaque consultation est journalisée ; dossiers refusés archivés comme preuve.
   **Définir `IDENTITE_KEY`** en production et la sauvegarder séparément (sans elle, les dossiers sont illisibles).
   Durée de conservation, droit d'accès et de rectification : à fixer avec la CDP avant lancement.
+- **Smile ID (optionnel)** : si configuré, selfie + pièce recto/verso sont envoyés à Smile ID (Document
+  Verification : authenticité, lecture de la pièce, selfie ↔ photo). Le vérificateur voit le verdict, le nom,
+  le numéro et la date d'expiration lus. **Consultatif** : la décision reste humaine. Le rappel de Smile ID n'est
+  pas cru tel quel (sa signature ne couvre que la date) : le résultat est relu chez Smile ID. Résultat chiffré.
+  Non testé contre la vraie API (hôte inaccessible en développement) : valider en bac à sable avant la production
+  (codes résultat, types de pièces acceptés pour le Sénégal). Transfert de données à un prestataire étranger :
+  à déclarer à la CDP ; le texte de consentement mentionne Smile ID quand il est actif.
 - **Disparition déclarée par un citoyen = en attente** : invisible, aucune alerte, tant que la Police, la
   Gendarmerie ou la protection de l'enfance n'a pas vérifié l'identité du déclarant et son lien avec la
   personne (bouton « ✅ Vérifié : publier »). « Pris en charge » ne publie pas. Aucun « retrouvé » ni
