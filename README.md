@@ -138,6 +138,11 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
 - **Transparence pour le citoyen** (`/#/identite`) : liste de qui a consulté son dossier (organisation, date et
   heure, action ; jamais le numéro de l'agent), y compris l'équipe de la plateforme et Smile ID. Bouton « Signaler »
   : consultation contestée journalisée et SMS aux `ADMIN_TELEPHONES` (3 par jour et par compte).
+- **Enquête** : la Police ou la Gendarmerie peut ouvrir une enquête sur un déclarant suspect (motif et référence
+  obligatoires) depuis son dossier. Leurs consultations (dossier, photos) lui sont masquées pendant 30 jours, depuis
+  1 h avant l'ouverture ; rouvrir prolonge sans changer le début. Les décisions (identité validée ou refusée)
+  restent visibles. Jamais masqué à l'administrateur : « Enquêtes en cours » (`/#/admin`), bouton « Clore »
+  (tout redevient visible). Ouverture, prolongation et clôture journalisées.
 - **Surveillance des autorités** : plafond par agent sur 24 h (dossiers d'identité, avis confidentiels, recherches
   par visage), compté dans le journal. Un dossier rouvert ne compte qu'une fois ; les images d'une pièce ne sont
   servies que pour un dossier ouvert. Plafond atteint : accès bloqué, SMS aux `ADMIN_TELEPHONES`, agent en rouge

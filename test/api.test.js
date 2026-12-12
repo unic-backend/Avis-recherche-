@@ -994,6 +994,7 @@ test('administration : deux facteurs, journal nominatif et scellé, sauvegarde',
 
 test('autorités : plafond de consultations sensibles par agent, alerte aux administrateurs', async () => {
   const agent = await orgConnectee({ nom: 'Brigade de Ouakam', type: 'gendarmerie', telephone: '33 800 00 19', identifiant: 'gend.ouakam' });
+  globalThis.ouakam = agent;
   const ids = [];
   for (const titre of ['Awa Ba, 7 ans', 'Binta Ba, 9 ans', 'Coumba Ba, 5 ans']) ids.push((await req('POST', '/api/avis', { body: avisValide({ titre }) })).data.id);
   const voir = (id) => req('GET', `/api/pro/avis/${id}/identite`, { headers: agent });
@@ -1046,6 +1047,45 @@ test('transparence : le citoyen voit qui a consulté son dossier, sans numéro d
   for (let i = 0; i < 50 && !smsRecus.length; i++) await attendre(20);
   assert.ok(smsRecus.some((l) => l.includes('+221775550099') && l.includes('consultation anormale')));
   assert.ok((await req('GET', '/api/admin/journal', { headers: A })).data.some((j) => j.action === 'acces_conteste' && j.detail.startsWith('Brigade de Ouakam')));
+});
+
+test('enquête : consultations Police/Gendarmerie masquées au déclarant, contrôle de l\'admin', async () => {
+  const C = { Cookie: COMPTE };
+  const disparition = (await req('GET', '/api/compte/avis', { headers: C })).data.find((x) => x.type === 'personne' && x.statut === 'perdu');
+  const ouvrir = (headers, motif) => req('POST', `/api/pro/avis/${disparition.id}/enquete`, { body: { motif }, headers });
+  const enfance = await orgConnectee({ nom: 'AEMO Dakar', type: 'enfance', telephone: '33 800 00 20', identifiant: 'aemo.dakar' });
+  assert.equal((await ouvrir(enfance, 'Déclarant suspect, PV 123/2026')).status, 403, 'Police et Gendarmerie seulement');
+  const police = ouakam;
+  assert.equal((await ouvrir(police, 'court')).status, 400);
+  const visibles = async () => (await req('GET', '/api/compte/acces', { headers: C })).data;
+  assert.ok((await visibles()).some((x) => x.nom === 'Brigade de Ouakam'));
+
+  const ouverte = await ouvrir(police, 'Déclarant suspect de trafic, PV 123/2026');
+  assert.equal(ouverte.status, 201);
+  assert.equal(ouverte.data.org_nom, 'Brigade de Ouakam');
+  const dossier = await req('GET', `/api/pro/avis/${disparition.id}/identite`, { headers: police });
+  assert.equal(dossier.data.enquete.id, ouverte.data.id);
+  assert.ok(!JSON.stringify(dossier.data.enquete).includes('+221'), 'numéro de l\'agent non diffusé');
+  // Le déclarant ne voit plus les consultations Police/Gendarmerie (ni celle qui vient d'avoir lieu) ; le reste demeure.
+  let acces = await visibles();
+  assert.ok(!acces.some((x) => ['gendarmerie', 'police'].includes(x.type) && /consulté|photos/.test(x.quoi)), JSON.stringify(acces));
+  assert.ok(acces.some((x) => x.nom === 'Équipe de la plateforme') && acces.some((x) => x.nom.startsWith('Smile ID')));
+
+  // Rouvrir prolonge la même enquête (début inchangé).
+  const prolongee = await ouvrir(police, 'Prolongation demandée par le parquet');
+  assert.equal(prolongee.status, 200);
+  assert.deepEqual([prolongee.data.id, prolongee.data.debut], [ouverte.data.id, ouverte.data.debut]);
+  const liste = (await req('GET', '/api/admin/enquetes', { headers: A })).data;
+  assert.equal(liste.filter((e) => e.user_id === disparition.user_id).length, 1);
+  assert.equal(liste[0].motif, 'Déclarant suspect de trafic, PV 123/2026');
+
+  // L'administrateur clôt : tout redevient visible pour le citoyen.
+  assert.equal((await req('POST', `/api/admin/enquetes/${ouverte.data.id}/clore`, { body: {}, headers: A })).status, 200);
+  assert.equal((await req('POST', `/api/admin/enquetes/${ouverte.data.id}/clore`, { body: {}, headers: A })).status, 404);
+  acces = await visibles();
+  assert.ok(acces.some((x) => x.nom === 'Brigade de Ouakam' && x.quoi.includes('consulté')));
+  const journal = (await req('GET', '/api/admin/journal', { headers: A })).data.map((j) => j.action);
+  for (const action of ['enquete_ouverte', 'enquete_prolongee', 'enquete_close']) assert.ok(journal.includes(action), action);
 });
 
 test('limite anti-spam des publications', async () => {

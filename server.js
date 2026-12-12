@@ -225,6 +225,17 @@ db.exec(`
     motif TEXT, soumis_le TEXT, decide_le TEXT, decide_par TEXT,
     archive_le TEXT NOT NULL DEFAULT (datetime('now'))
   );
+  -- Enquête sur un déclarant : consultations Police/Gendarmerie masquées au citoyen jusqu'à « fin ».
+  CREATE TABLE IF NOT EXISTS enquetes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES utilisateurs(id) ON DELETE CASCADE,
+    avis_id INTEGER,
+    org_id INTEGER NOT NULL REFERENCES organisations(id),
+    agent TEXT NOT NULL,
+    motif TEXT NOT NULL,
+    debut TEXT NOT NULL DEFAULT (datetime('now')),
+    fin TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS visages_comptes (
     user_id INTEGER PRIMARY KEY REFERENCES utilisateurs(id) ON DELETE CASCADE,
     descripteur BLOB NOT NULL
@@ -967,11 +978,15 @@ app.get('/api/compte/acces', (req, res) => {
   const lignes = db.prepare(`SELECT acteur, action, cree_le FROM journal WHERE action IN (${actions.map(() => '?').join(', ')})
     AND (detail LIKE ? OR ', ' || detail || ',' LIKE ?) ORDER BY id DESC LIMIT 500`).all(...actions, `${c} · %`, `%, ${c},%`);
   const orgs = new Map(db.prepare('SELECT id, nom, type FROM organisations').all().map((o) => [o.id, o]));
+  // Enquête en cours : consultations Police/Gendarmerie masquées depuis 1 h avant son ouverture, jusqu'à sa fin.
+  const masqueDepuis = db.prepare(`SELECT datetime(min(debut), '-1 hour') AS t FROM enquetes WHERE user_id = ? AND fin > datetime('now')`)
+    .get(req.user.id).t;
   const acces = [];
   const vus = new Set();
   for (const l of lignes) {
     const m = /^org:(\d+) /.exec(l.acteur);
     const o = m && orgs.get(Number(m[1]));
+    if (masqueDepuis && ORG_SUSPECTS.includes(o?.type) && l.action.endsWith('_identite') && l.cree_le >= masqueDepuis) continue;
     const qui = o ? { type: o.type, nom: o.nom } : l.acteur.startsWith('admin') ? { type: 'plateforme', nom: 'Équipe de la plateforme' } : null;
     const cle = qui && `${qui.nom}|${l.action}|${l.cree_le.slice(0, 15)}`; // une ligne par organisation, action et 10 min
     if (!qui || vus.has(cle)) continue;
@@ -1726,6 +1741,19 @@ admin.get('/surveillance', (req, res) => {
   }).sort((x, y) => y.n / y.plafond - x.n / x.plafond).slice(0, 100));
 });
 
+admin.get('/enquetes', (req, res) => {
+  res.json(db.prepare(`SELECT e.id, e.user_id, e.avis_id, e.agent, e.motif, e.debut, e.fin, o.nom AS org_nom FROM enquetes e
+    JOIN organisations o ON o.id = e.org_id WHERE e.fin > datetime('now') ORDER BY e.debut DESC`).all());
+});
+// Clore une enquête : les consultations masquées redeviennent visibles pour le citoyen.
+admin.post('/enquetes/:id/clore', (req, res) => {
+  const e = db.prepare(`SELECT * FROM enquetes WHERE id = ? AND fin > datetime('now')`).get(Number(req.params.id) || 0);
+  if (!e) return res.status(404).json({ erreur: 'Enquête introuvable ou déjà close.' });
+  db.prepare(`UPDATE enquetes SET fin = datetime('now') WHERE id = ?`).run(e.id);
+  journal(req, 'enquete_close', e.avis_id, `compte:${e.user_id}`);
+  res.json({ ok: true });
+});
+
 admin.post('/plafonds', (req, res) => {
   const { acteur: qui, action } = req.body || {};
   if (typeof qui !== 'string' || !qui.startsWith('org:') || !PLAFONDS_PRO[action]) return res.status(400).json({ erreur: 'Demande invalide.' });
@@ -1828,7 +1856,7 @@ const orgPublique = (o) => ({ id: o.id, nom: o.nom, type: o.type, telephone: o.t
 // Deux facteurs : mot de passe de l'organisation + code SMS envoyé au portable personnel d'un agent
 // enregistré par l'administrateur. Un mot de passe divulgué ne suffit pas ; chaque action porte le numéro de l'agent.
 // Étape 1 : identifiant, mot de passe, portable → code envoyé. Étape 2 : les mêmes + code → session.
-app.post('/api/pro/connexion', limiteur(20, 15 * 60 * 1000), async (req, res) => {
+app.post('/api/pro/connexion', limiteur(30, 15 * 60 * 1000), async (req, res) => {
   const { identifiant, motdepasse, code } = req.body || {};
   const o = typeof identifiant === 'string'
     ? db.prepare('SELECT * FROM organisations WHERE identifiant = ? AND actif = 1').get(identifiant.trim().toLowerCase())
@@ -1969,7 +1997,29 @@ pro.get('/avis/:id/identite', (req, res) => {
   const limite = plafondAtteint(req, 'consultation_identite', a.id);
   if (limite) return res.status(429).json({ erreur: limite });
   journal(req, 'consultation_identite', a.id, `compte:${a.user_id}`);
-  res.json(i);
+  res.json({ ...i, enquete: enqueteActive.get(a.user_id) || null });
+});
+
+// Enquête sur un déclarant suspect (Police, Gendarmerie) : leurs consultations de son dossier lui sont masquées
+// pendant 30 jours, pour ne pas l'alerter. Une seule enquête active par personne : la rouvrir la prolonge sans
+// changer son début. Jamais masquée à l'administrateur, qui peut la clore.
+const ENQUETE_JOURS = 30;
+const enqueteActive = db.prepare(`SELECT e.id, e.motif, e.debut, e.fin, o.nom AS org_nom FROM enquetes e
+  JOIN organisations o ON o.id = e.org_id WHERE e.user_id = ? AND e.fin > datetime('now') ORDER BY e.fin DESC LIMIT 1`);
+pro.post('/avis/:id/enquete', (req, res) => {
+  if (!ORG_SUSPECTS.includes(req.org.type)) return res.status(403).json({ erreur: 'Réservé à la Police et à la Gendarmerie.' });
+  const a = identiteDeclarant(req, res);
+  if (!a) return;
+  const motif = texte(req.body?.motif, { min: 10, max: 300 });
+  if (!motif) return res.status(400).json({ erreur: 'Indiquez le motif et la référence (PV, procédure), 10 caractères minimum.', champs: ['motif'] });
+  const active = enqueteActive.get(a.user_id);
+  if (active) db.prepare(`UPDATE enquetes SET fin = datetime('now', '+${ENQUETE_JOURS} days') WHERE id = ?`).run(active.id);
+  else {
+    db.prepare(`INSERT INTO enquetes (user_id, avis_id, org_id, agent, motif, fin) VALUES (?, ?, ?, ?, ?, datetime('now', '+${ENQUETE_JOURS} days'))`)
+      .run(a.user_id, a.id, req.org.id, req.org.agent, motif);
+  }
+  journal(req, active ? 'enquete_prolongee' : 'enquete_ouverte', a.id, `compte:${a.user_id} · ${motif}`);
+  res.status(active ? 200 : 201).json(enqueteActive.get(a.user_id));
 });
 pro.get('/avis/:id/identite/images/:cle', (req, res) => {
   const a = identiteDeclarant(req, res);

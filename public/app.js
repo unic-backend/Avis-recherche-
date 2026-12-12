@@ -1533,6 +1533,27 @@ async function vueAdmin() {
       valider(a, a.verifie ? '✓ Vérifier' : '✓ Vérifier et publier'), cloturer(a), supprimer(a), bloquer(a)))
     : [h('p', { class: 'empty' }, 'Tout est vérifié. 🎉')]))).catch((e) => nouveaux.replaceChildren(h('p', { class: 'help' }, e.message)));
 
+  // Enquêtes en cours : consultations masquées au citoyen. Contrôle des abus : l'admin peut clore.
+  const enquetes = h('div', { class: 'zones' });
+  async function chargerEnquetes() {
+    const liste = await api('/api/admin/enquetes', opts('GET'));
+    enquetes.replaceChildren(...(liste.length ? liste.map((e) => h('div', { class: 'zone-row' },
+      h('div', {}, h('strong', {}, `${e.org_nom} · ${telLocal(e.agent)}`),
+        h('p', { class: 'meta' }, `Compte ${e.user_id}${e.avis_id ? ` · avis ${e.avis_id}` : ''} · du ${dateFr(e.debut)} au ${dateFr(e.fin)}`),
+        h('p', { class: 'meta' }, `Motif : ${e.motif}`)),
+      h('div', { class: 'actions' }, h('button', { class: 'btn btn-ghost small', onclick: action(async () => {
+        if (!confirm('Clore cette enquête ? Le citoyen verra de nouveau les consultations masquées.')) return;
+        await api(`/api/admin/enquetes/${e.id}/clore`, opts('POST', {}));
+        toast('Enquête close (journalisé).');
+        chargerEnquetes();
+      }) }, 'Clore'))))
+      : [h('p', { class: 'help' }, 'Aucune enquête en cours.')]));
+  }
+  page.append(h('h2', { class: 'section-title' }, '🔒 Enquêtes en cours'),
+    h('p', { class: 'help' }, 'Consultations de la Police et de la Gendarmerie masquées au citoyen (30 jours, renouvelables). Vérifiez que chaque motif est réel.'),
+    enquetes);
+  chargerEnquetes().catch((e) => enquetes.replaceChildren(h('p', { class: 'help' }, e.message)));
+
   // Surveillance : consultations sensibles des autorités (plafond par agent sur 24 h).
   const surveillance = h('div', { class: 'zones' });
   async function chargerSurveillance() {
@@ -1745,11 +1766,28 @@ async function vuePro() {
     } }, identite ? '✅ Identité contrôlée : publier' : '✅ Vérifié : publier');
     // Dossier d'identité du déclarant (pièce, selfies, adresse) : consultation journalisée.
     const dossier = h('div', { class: 'identite-panneau' });
+    // Enquête (Police, Gendarmerie) : nos consultations sont masquées au déclarant pendant 30 jours.
+    const blocEnquete = (enquete) => {
+      const zone = h('div', {});
+      const rendre = (e) => zone.replaceChildren(
+        e && h('p', { class: 'notice attente' }, `🔒 Enquête en cours (${e.org_nom}) jusqu'au ${dateFr(e.fin)} : les consultations de la Police et de la Gendarmerie sont masquées au déclarant.`),
+        h('button', { class: 'btn btn-ghost small', onclick: async () => {
+          const motif = prompt(`${e ? 'Prolonger l\'enquête de 30 jours.' : 'Ouvrir une enquête : vos consultations seront masquées au déclarant pendant 30 jours. L\'administrateur en est informé.'}\n\nMotif et référence (PV, procédure) :`);
+          if (!motif?.trim()) return;
+          try {
+            rendre(await api(`/api/pro/avis/${a.id}/enquete`, { method: 'POST', body: JSON.stringify({ motif: motif.trim() }) }));
+            toast('Enquête enregistrée (journalisée).');
+          } catch (err) { toast(err.message, 'error'); }
+        } }, e ? '🔒 Prolonger l\'enquête (30 jours)' : '🔒 Ouvrir une enquête'));
+      rendre(enquete);
+      return zone;
+    };
     const voirDossier = h('button', { class: 'btn btn-ghost small', onclick: async () => {
       voirDossier.disabled = true;
       try {
         const i = await api(`/api/pro/avis/${a.id}/identite`);
         dossier.replaceChildren(blocIdentite(i, (cle) => `/api/pro/avis/${a.id}/identite/images/${cle}`),
+          ORG_SUSPECTS.includes(org.type) && blocEnquete(i.enquete),
           i.statut === 'en_attente' && h('div', { class: 'actions' }, publier(true)));
       } catch (err) { voirDossier.disabled = false; toast(err.message, 'error'); }
     } }, '🪪 Voir la pièce d\'identité du déclarant');
