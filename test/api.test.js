@@ -171,7 +171,7 @@ before(async () => {
     env: {
       ...process.env, PORT, DATA_DIR, ADMIN_TOKEN: ADMIN, PUBLICATIONS_PAR_HEURE: 100, PUBLICATIONS_PAR_JOUR: 1000, SMS_PROVIDER: 'console',
       PUSH_HOSTS: '127.0.0.1', NODE_TLS_REJECT_UNAUTHORIZED: '0', HTTPS_PROXY: '', https_proxy: '', NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1',
-      ADMIN_TELEPHONES: '77 555 00 99',
+      ADMIN_TELEPHONES: '77 555 00 99', PRO_DOSSIERS_JOUR: 2,
       SMILE_PARTNER_ID: '1234', SMILE_API_KEY: 'cle-smile-test', SMILE_CALLBACK_URL: `${BASE}/api/smile/resultat`,
       SMILE_SERVEUR: `https://127.0.0.1:${smileSrv.address().port}/v1`,
     },
@@ -990,6 +990,39 @@ test('administration : deux facteurs, journal nominatif et scellé, sauvegarde',
   assert.equal(copie.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.ok(copie.prepare("SELECT 1 FROM sqlite_master WHERE name IN ('identites', 'journal')").all().length === 2, 'schéma complet');
   copie.close();
+});
+
+test('autorités : plafond de consultations sensibles par agent, alerte aux administrateurs', async () => {
+  const agent = await orgConnectee({ nom: 'Brigade de Ouakam', type: 'gendarmerie', telephone: '33 800 00 19', identifiant: 'gend.ouakam' });
+  const ids = [];
+  for (const titre of ['Awa Ba, 7 ans', 'Binta Ba, 9 ans', 'Coumba Ba, 5 ans']) ids.push((await req('POST', '/api/avis', { body: avisValide({ titre }) })).data.id);
+  const voir = (id) => req('GET', `/api/pro/avis/${id}/identite`, { headers: agent });
+  assert.equal((await fetch(`${BASE}/api/pro/avis/${ids[0]}/identite/images/selfie`, { headers: agent })).status, 403, 'images : dossier ouvert d\'abord');
+  assert.equal((await voir(ids[0])).status, 200);
+  assert.equal((await voir(ids[0])).status, 200, 'un dossier rouvert ne compte qu\'une fois');
+  assert.equal((await voir(ids[1])).status, 200);
+  smsRecus.length = 0;
+  const bloque = await voir(ids[2]);
+  assert.equal(bloque.status, 429);
+  assert.match(bloque.data.erreur, /Limite atteinte : 2 dossiers/);
+  assert.equal((await voir(ids[2])).status, 429);
+  assert.equal((await voir(ids[0])).status, 200, 'dossier déjà ouvert : toujours lisible');
+  for (let i = 0; i < 50 && !smsRecus.length; i++) await attendre(20);
+  const alertes = smsRecus.filter((l) => l.includes('+221775550099') && l.includes('ALERTE'));
+  assert.equal(alertes.length, 1, 'une seule alerte SMS aux administrateurs');
+  assert.match(alertes[0], /Brigade de Ouakam/);
+
+  // L'administrateur voit l'agent bloqué et peut lever la limite (journalisé).
+  const surv = (await req('GET', '/api/admin/surveillance', { headers: A })).data;
+  const ligne = surv.find((l) => l.acteur.includes('Brigade de Ouakam'));
+  assert.deepEqual([ligne.action, ligne.n, ligne.plafond, ligne.bloque], ['consultation_identite', 2, 2, true]);
+  assert.equal(surv[0].acteur, ligne.acteur, 'les plus actifs d\'abord');
+  assert.equal((await req('POST', '/api/admin/plafonds', { body: { acteur: ligne.acteur, action: 'inconnue' }, headers: A })).status, 400);
+  assert.equal((await req('POST', '/api/admin/plafonds', { body: { acteur: ligne.acteur, action: 'consultation_identite' }, headers: A })).status, 200);
+  assert.equal((await voir(ids[2])).status, 200, 'limite levée');
+  const journal = (await req('GET', '/api/admin/journal', { headers: A })).data;
+  assert.ok(journal.some((j) => j.action === 'plafond_atteint' && j.acteur === ligne.acteur));
+  assert.ok(journal.some((j) => j.action === 'plafond_leve' && j.acteur === 'admin +221775550099'));
 });
 
 test('limite anti-spam des publications', async () => {

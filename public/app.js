@@ -1508,6 +1508,26 @@ async function vueAdmin() {
       valider(a, a.verifie ? '✓ Vérifier' : '✓ Vérifier et publier'), cloturer(a), supprimer(a), bloquer(a)))
     : [h('p', { class: 'empty' }, 'Tout est vérifié. 🎉')]))).catch((e) => nouveaux.replaceChildren(h('p', { class: 'help' }, e.message)));
 
+  // Surveillance : consultations sensibles des autorités (plafond par agent sur 24 h).
+  const surveillance = h('div', { class: 'zones' });
+  async function chargerSurveillance() {
+    const liste = await api('/api/admin/surveillance', opts('GET'));
+    surveillance.replaceChildren(...(liste.length ? liste.map((l) => h('div', { class: `zone-row${l.bloque ? ' alerte' : ''}` },
+      h('div', {}, h('strong', {}, l.acteur.replace(/^org:\d+ /, '')),
+        h('p', { class: 'meta' }, `${l.bloque ? '🚨 Limite atteinte · ' : ''}${l.n} / ${l.plafond} ${l.libelle} en 24 h`)),
+      l.bloque && h('div', { class: 'actions' }, h('button', { class: 'btn btn-ghost small', onclick: action(async () => {
+        if (!confirm(`Lever la limite pour ${l.acteur} ? Vérifiez d'abord auprès de son service que ces consultations sont justifiées.`)) return;
+        await api('/api/admin/plafonds', opts('POST', { acteur: l.acteur, action: l.action }));
+        toast('Limite levée (journalisé).');
+        chargerSurveillance();
+      }) }, 'Lever la limite'))))
+      : [h('p', { class: 'help' }, 'Aucune consultation sensible depuis 24 h.')]));
+  }
+  page.append(h('h2', { class: 'section-title' }, '🛰️ Surveillance des autorités (24 h)'),
+    h('p', { class: 'help' }, 'Dossiers d\'identité, avis confidentiels et recherches par visage, par agent. Au-delà de la limite, l\'accès est bloqué et vous êtes prévenu par SMS.'),
+    surveillance);
+  chargerSurveillance().catch((e) => surveillance.replaceChildren(h('p', { class: 'help' }, e.message)));
+
   // Journal des actions sensibles (accès aux données confidentielles, recherches par visage…)
   const journalEl = h('div', { class: 'journal' }, h('div', { class: 'card skeleton' }));
   const integrite = h('div', { 'aria-live': 'polite' });

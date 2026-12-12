@@ -437,6 +437,46 @@ function journal(req, action, avisId = null, detail = null) {
   stmtJournal.run(j.acteur, action, avisId, detail, j.cree_le, dernierSceau);
 }
 
+// ---------- Surveillance des autorités ----------
+// Consultations sensibles : plafond par agent sur 24 h glissantes, compté dans le journal (survit aux
+// redémarrages). Plafond atteint : refus, journal, SMS aux administrateurs. L'administrateur peut lever la limite.
+const PLAFONDS_PRO = {
+  consultation_identite: Number(process.env.PRO_DOSSIERS_JOUR) || 20,
+  consultation: Number(process.env.PRO_CONFIDENTIELS_JOUR) || 60,
+  recherche_visage: Number(process.env.PRO_VISAGES_JOUR) || 30,
+};
+const LIBELLES_PLAFONDS = { consultation_identite: 'dossiers d\'identité', consultation: 'avis confidentiels', recherche_visage: 'recherches par visage' };
+db.exec(`CREATE INDEX IF NOT EXISTS journal_acteur ON journal (acteur, action, cree_le);
+  CREATE INDEX IF NOT EXISTS journal_action ON journal (action, detail)`);
+
+// Début du comptage : il y a 24 h, ou la dernière levée de limite par l'administrateur.
+const debutComptage = (qui, action) => db.prepare(`SELECT max(datetime('now', '-1 day'), coalesce(max(cree_le), '')) AS t
+  FROM journal WHERE action = 'plafond_leve' AND detail = ?`).get(`${qui} · ${action}`).t;
+// Un même avis rouvert ne compte qu'une fois.
+const consultations = (qui, action, depuis) => db.prepare(`SELECT COUNT(DISTINCT coalesce(avis_id, -id)) AS n FROM journal
+  WHERE acteur = ? AND action = ? AND cree_le > ?`).get(qui, action, depuis).n;
+
+function alerterAdmins(message) {
+  console.warn(`🚨 ${message}`);
+  for (const tel of ADMIN_TELEPHONES) sms.envoyerSms(tel, message).catch((e) => console.error('sms', e.message));
+}
+
+// Avant une consultation sensible par une autorité : null si permise, sinon le message de refus.
+function plafondAtteint(req, action, avisId = null) {
+  if (!req.org) return null;
+  const qui = acteur(req);
+  const depuis = debutComptage(qui, action);
+  const deja = avisId != null && db.prepare(`SELECT 1 FROM journal WHERE acteur = ? AND action = ? AND avis_id = ? AND cree_le > ?`)
+    .get(qui, action, avisId, depuis);
+  if (deja || consultations(qui, action, depuis) < PLAFONDS_PRO[action]) return null;
+  // Une alerte par dépassement (pas une par tentative).
+  if (!db.prepare(`SELECT 1 FROM journal WHERE acteur = ? AND action = 'plafond_atteint' AND detail = ? AND cree_le > ?`).get(qui, action, depuis)) {
+    journal(req, 'plafond_atteint', null, action);
+    alerterAdmins(`ALERTE Avis de recherche : ${qui} a atteint la limite de ${PLAFONDS_PRO[action]} ${LIBELLES_PLAFONDS[action]} en 24 h. Verifiez sur la page admin.`);
+  }
+  return `Limite atteinte : ${PLAFONDS_PRO[action]} ${LIBELLES_PLAFONDS[action]} en 24 h. L'équipe de la plateforme est prévenue ; appelez-la en cas d'urgence.`;
+}
+
 // Cas clos : les données biométriques ne sont plus nécessaires, elles sont effacées.
 const effacerVisage = (avisId) => db.prepare('DELETE FROM visages WHERE avis_id = ?').run(avisId);
 
@@ -1231,7 +1271,11 @@ app.get('/api/avis/:id', (req, res) => {
   if (complet) {
     row.nb_temoignages = db.prepare('SELECT COUNT(*) AS n FROM temoignages WHERE avis_id = ?').get(id).n;
     row.proprietaire = estProprietaire(req, priv);
-    if (req.org && !row.proprietaire && (row.prive || !row.verifie)) journal(req, 'consultation', id);
+    if (req.org && !row.proprietaire && (row.prive || !row.verifie)) {
+      const limite = plafondAtteint(req, 'consultation', id);
+      if (limite) return res.status(429).json({ erreur: limite });
+      journal(req, 'consultation', id);
+    }
   }
   row.suivis = db.prepare(`SELECT s.action, s.message, s.cree_le, o.nom AS org_nom, o.type AS org_type
     FROM suivis s JOIN organisations o ON o.id = s.org_id
@@ -1624,6 +1668,24 @@ admin.get('/journal', (req, res) => {
 });
 admin.get('/journal/integrite', (req, res) => res.json(verifierJournal()));
 
+// Consultations sensibles des autorités sur 24 h, les plus actives d'abord.
+admin.get('/surveillance', (req, res) => {
+  const actions = Object.keys(PLAFONDS_PRO);
+  const lignes = db.prepare(`SELECT DISTINCT acteur, action FROM journal WHERE acteur LIKE 'org:%'
+    AND action IN (${actions.map(() => '?').join(', ')}) AND cree_le > datetime('now', '-1 day')`).all(...actions);
+  res.json(lignes.map(({ acteur: qui, action }) => {
+    const n = consultations(qui, action, debutComptage(qui, action));
+    return { acteur: qui, action, libelle: LIBELLES_PLAFONDS[action], n, plafond: PLAFONDS_PRO[action], bloque: n >= PLAFONDS_PRO[action] };
+  }).sort((x, y) => y.n / y.plafond - x.n / x.plafond).slice(0, 100));
+});
+
+admin.post('/plafonds', (req, res) => {
+  const { acteur: qui, action } = req.body || {};
+  if (typeof qui !== 'string' || !qui.startsWith('org:') || !PLAFONDS_PRO[action]) return res.status(400).json({ erreur: 'Demande invalide.' });
+  journal(req, 'plafond_leve', null, `${qui} · ${action}`);
+  res.json({ ok: true });
+});
+
 // ---------- Organisations : gestion par l'admin ----------
 const scrypt = (mdp, sel) => new Promise((ok, ko) => crypto.scrypt(mdp, sel, 64, (e, k) => (e ? ko(e) : ok(k))));
 
@@ -1857,12 +1919,17 @@ pro.get('/avis/:id/identite', (req, res) => {
   if (!a) return;
   const i = lireIdentite(a.user_id);
   if (!i) return res.status(404).json({ erreur: 'Le déclarant n\'a pas fait vérifier son identité.' });
+  const limite = plafondAtteint(req, 'consultation_identite', a.id);
+  if (limite) return res.status(429).json({ erreur: limite });
   journal(req, 'consultation_identite', a.id, `compte:${a.user_id}`);
   res.json(i);
 });
 pro.get('/avis/:id/identite/images/:cle', (req, res) => {
   const a = identiteDeclarant(req, res);
   if (!a) return;
+  // Images : seulement d'un dossier ouvert (et donc compté) par ce même agent depuis 24 h.
+  if (!db.prepare(`SELECT 1 FROM journal WHERE acteur = ? AND action = 'consultation_identite' AND avis_id = ? AND cree_le > datetime('now', '-1 day')`)
+    .get(acteur(req), a.id)) return res.status(403).json({ erreur: 'Ouvrez d\'abord le dossier d\'identité.' });
   const img = imageIdentite(a.user_id, req.params.cle);
   if (!img) return res.status(404).json({ erreur: 'Image introuvable.' });
   journal(req, 'image_identite', a.id, `compte:${a.user_id} · ${req.params.cle}`);
@@ -1884,6 +1951,8 @@ pro.post('/rapprochements', sensible, (req, res) => {
 const quotaVisagesOrg = quota(100, 24 * 60 * 60 * 1000);
 pro.post('/recherche-visage', sensible, async (req, res) => {
   if (!quotaVisagesOrg(req.org.id)) return res.status(429).json({ erreur: 'Quota de recherches atteint pour aujourd\'hui.' });
+  const limite = plafondAtteint(req, 'recherche_visage');
+  if (limite) return res.status(429).json({ erreur: limite });
   const img = decoderJpeg(req.body?.photo, MAX_PHOTO_BYTES);
   if (!img) return res.status(400).json({ erreur: 'Photo invalide (JPEG, 3 Mo max).' });
   const statut = req.body?.statut === 'trouve' ? 'trouve' : 'perdu';

@@ -52,6 +52,9 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 | `DATA_DIR`    | `./data` | Base SQLite + photos (à sauvegarder)                   |
 | `ADMIN_TOKEN` | —        | Clé de la page de modération : 24 caractères minimum, sinon administration désactivée |
 | `ADMIN_TELEPHONES` | —   | Numéros administrateurs (virgules). Second facteur : clé + compte connecté par SMS sur un de ces numéros |
+| `PRO_DOSSIERS_JOUR` | `20` | Dossiers d'identité qu'un agent peut ouvrir en 24 h |
+| `PRO_CONFIDENTIELS_JOUR` | `60` | Avis confidentiels (non publics) qu'un agent peut consulter en 24 h |
+| `PRO_VISAGES_JOUR` | `30` | Recherches par visage par agent en 24 h (en plus de 100 par organisation) |
 | `SAUVEGARDES_JOURS` | `7` | Sauvegardes quotidiennes de la base conservées dans `DATA_DIR/sauvegardes` |
 | `VAPID_SUBJECT` | `mailto:alertes@example.org` | Contact exigé par les services push : **mettre votre e-mail** |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | générées dans `DATA_DIR/vapid.json` | Clés des notifications (ne jamais les changer après lancement) |
@@ -132,6 +135,10 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
   ne suffit pas. Chaque connexion et chaque action portent le numéro de l'agent ; un agent retiré est déconnecté
   immédiatement. Organisation sans agent : connexion impossible (ajouter les agents après la mise à jour ;
   les sessions ouvertes avant sont fermées).
+- **Surveillance des autorités** : plafond par agent sur 24 h (dossiers d'identité, avis confidentiels, recherches
+  par visage), compté dans le journal. Un dossier rouvert ne compte qu'une fois ; les images d'une pièce ne sont
+  servies que pour un dossier ouvert. Plafond atteint : accès bloqué, SMS aux `ADMIN_TELEPHONES`, agent en rouge
+  dans « Surveillance des autorités » (`/#/admin`). L'administrateur peut lever la limite (journalisé).
 - **Journal** : accès aux données confidentielles, vérifications, recherches par visage, blocages (`/#/admin`).
   Nominatif (numéro de l'administrateur). **Scellé** : chaque action est chaînée à la précédente (HMAC avec
   `SECRET`) ; une modification ou un effacement dans la base est signalé (page admin, démarrage). Le sceau du
