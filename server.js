@@ -32,6 +32,12 @@ const LIENS = ['parent', 'fratrie', 'conjoint', 'famille', 'proche', 'autre'];
 const SESSION_COMPTE_JOURS = 30;
 const SEUIL_VISAGE = 0.6;        // distance au-delà : visages différents
 const SEUIL_VISAGE_FORT = 0.45;  // en dessous : ressemblance forte, les autorités sont alertées
+// Recherche par un citoyen : aucune erreur tolérée. Deux photos, toutes deux sous ce seuil, et un écart net
+// avec le deuxième avis le plus proche ; sinon aucun résultat n'est montré (les autorités prennent le relais).
+const SEUIL_VISAGE_CITOYEN = 0.4;
+const MARGE_VISAGE_CITOYEN = 0.08;
+const COHERENCE_PHOTOS = 0.45;   // les deux photos doivent montrer la même personne
+const VISAGE_RECHERCHES_JOUR = Number(process.env.VISAGE_RECHERCHES_JOUR) || 10; // par compte citoyen
 const RAYONS_KM = [1, 3, 5, 10, 25, 50];
 const ORG_TYPES = ['police', 'gendarmerie', 'hopital', 'enfance', 'association'];
 const ORG_RAYONS_KM = [5, 10, 25, 50, 100]; // null = compétence nationale
@@ -335,7 +341,7 @@ const hmac = (s) => crypto.createHmac('sha256', SECRET).update(s).digest('hex');
 
 // Journal des accès sensibles.
 const stmtJournal = db.prepare('INSERT INTO journal (acteur, action, avis_id, detail) VALUES (?, ?, ?, ?)');
-const acteur = (req) => (req.org ? `org:${req.org.id} ${req.org.nom}` : req.user ? `compte:${req.user.id}` : 'admin');
+const acteur = (req) => (req.org ? `org:${req.org.id} ${req.org.nom}` : req.user ? `compte:${req.user.id} ${req.user.telephone}` : 'admin');
 const journal = (req, action, avisId = null, detail = null) => stmtJournal.run(acteur(req), action, avisId, detail);
 
 // Cas clos : les données biométriques ne sont plus nécessaires, elles sont effacées.
@@ -512,11 +518,14 @@ function ressemblances(v, { type, statut, exclure = 0, limite = 12 }) {
     .slice(0, limite);
 }
 
-// ---------- Reconnaissance faciale (réservée aux autorités) ----------
+// ---------- Reconnaissance faciale ----------
 // Règles de sécurité :
-// - aucune recherche par visage n'est ouverte au public ; la personne qui signale ne voit jamais de résultat
-//   (un ravisseur saurait sinon que l'enfant qu'il détient est recherché) ;
-// - un résultat n'est qu'un indice : seule une autorité confirme, après vérification d'identité ;
+// - autorités habilitées : recherche dans toutes les personnes disparues et trouvées (indices à vérifier) ;
+// - citoyens à l'identité vérifiée : seulement parmi les disparitions vérifiées et déjà publiques, avec des
+//   exigences strictes (2 photos nettes, seuil serré, aucun résultat en cas de doute) ; chaque recherche est
+//   journalisée avec l'identité du demandeur et toute correspondance alerte les autorités ;
+// - jamais de recherche dans les signalements confidentiels (personnes trouvées) ni dans les avis non vérifiés ;
+// - un résultat n'est qu'un indice : l'identité se confirme en personne ;
 // - seul le descripteur numérique est conservé, et il est effacé quand le cas est clos.
 const lireVisage = (id) => {
   const r = db.prepare('SELECT descripteur FROM visages WHERE avis_id = ?').get(id);
@@ -533,12 +542,14 @@ function visagesProches(d, { statut, exclure = 0, limite = 10 }) {
     .slice(0, limite);
 }
 
-// Analyse la photo d'une personne. visage : 0 = aucun visage net, 1 = analysé, 2 = plusieurs visages (non utilisable).
-async function indexerVisage(a) {
+// Analyse la photo d'une personne. visage : 0 = aucun visage net, 1 = analysé, 2 = plusieurs visages,
+// 3 = visage inexploitable (trop petit, flou, de profil ou penché).
+async function indexerVisage(a, { alerter = true } = {}) {
   const { nb, descripteur } = await vision.visage(fs.readFileSync(fichiersPhoto(a.photo)[0]));
-  db.prepare('UPDATE avis SET visage = ? WHERE id = ?').run(nb === 0 ? 0 : nb === 1 ? 1 : 2, a.id);
-  if (!descripteur) return;
+  db.prepare('UPDATE avis SET visage = ? WHERE id = ?').run(descripteur ? 1 : nb === 0 ? 0 : nb > 1 ? 2 : 3, a.id);
+  if (!descripteur) return effacerVisage(a.id);
   db.prepare('INSERT OR REPLACE INTO visages (avis_id, descripteur) VALUES (?, ?)').run(a.id, vision.versBlob(descripteur));
+  if (!alerter) return;
   const fort = visagesProches(descripteur, { statut: a.statut === 'trouve' ? 'perdu' : 'trouve', exclure: a.id })
     .filter((x) => x.visage_distance < SEUIL_VISAGE_FORT);
   if (fort.length) {
@@ -546,6 +557,32 @@ async function indexerVisage(a) {
     alerterAutorites(a, { title: '⚠️ Correspondance possible à vérifier', body: `Une ressemblance de visage concerne un avis à ${a.ville}. Ouvrez votre tableau de bord.` },
       'high', ORG_SENSIBLES);
   }
+}
+
+// Méthode de calcul changée (ex. redressement du visage) : tous les visages en cours sont recalculés.
+async function reindexerVisages() {
+  if (db.prepare('PRAGMA user_version').get().user_version >= vision.VERSION_VISAGE) return;
+  const liste = db.prepare(`SELECT id, photo FROM avis WHERE type = 'personne' AND resolu = 0 AND photo IS NOT NULL`).all();
+  for (const a of liste) await indexerVisage(a, { alerter: false }).catch((err) => console.error('visage', a.id, err.message));
+  db.exec(`PRAGMA user_version = ${vision.VERSION_VISAGE}`);
+  if (liste.length) console.log(`${liste.length} visage(s) recalculé(s).`);
+}
+
+// Recherche citoyenne : disparitions vérifiées et publiques seulement. Pour chaque avis, on retient la plus
+// mauvaise des deux distances (les deux photos doivent ressembler). Renvoie { avis, distance } ou un refus.
+function correspondanceCitoyenne(descripteurs) {
+  const classes = db.prepare(`SELECT avis.id, v.descripteur FROM avis JOIN visages v ON v.avis_id = avis.id
+      WHERE type = 'personne' AND statut = 'perdu' AND resolu = 0 AND ${VISIBLE}`).all()
+    .map((r) => {
+      const g = vision.depuisBlob(r.descripteur);
+      return { id: r.id, distance: Math.max(...descripteurs.map((d) => vision.distanceVisage(d, g))) };
+    })
+    .sort((x, y) => x.distance - y.distance);
+  const [premier, second] = classes;
+  if (!premier || premier.distance >= SEUIL_VISAGE_CITOYEN) return { avis: null };
+  // Deux avis presque aussi ressemblants : trop incertain pour un citoyen.
+  if (second && second.distance - premier.distance < MARGE_VISAGE_CITOYEN) return { avis: null, ambigu: true, premier };
+  return { avis: stmt.avisVisible.get(premier.id), distance: premier.distance };
 }
 
 // ---------- Rapprochement personnes trouvées ↔ disparues ----------
@@ -769,6 +806,54 @@ app.get('/api/verifier', limiteur(30, 60 * 60 * 1000), (req, res) => {
     WHERE ${VISIBLE} AND resolu = 0 AND statut IN ('vole', 'perdu') AND (immat_norm = ? OR serie_norm = ?) LIMIT 5`).all(n, n));
 });
 
+// ---------- Recherche par visage pour les citoyens identifiés ----------
+// Pour qui trouve un enfant ou une personne égarée loin d'un commissariat.
+const quotaVisagesCompte = quota(VISAGE_RECHERCHES_JOUR, 24 * 60 * 60 * 1000);
+const CONSEILS_PHOTO = {
+  aucun: 'Aucun visage détecté. Photographiez le visage de face, en grand, à la lumière.',
+  plusieurs: 'Plusieurs visages sur la photo. Cadrez une seule personne.',
+  petit: 'Visage trop petit. Rapprochez-vous (environ 1 mètre).',
+  flou: 'Photo pas assez nette. Restez immobile, à la lumière, et reprenez la photo.',
+  profil: 'Visage de profil. Prenez la photo bien de face.',
+  incline: 'Tête trop penchée. Prenez la photo bien droite.',
+  differents: 'Les deux photos ne montrent pas la même personne. Reprenez-les.',
+};
+
+app.post('/api/visage/recherche', limiteur(30, 24 * 60 * 60 * 1000), async (req, res) => {
+  if (!req.user) return res.status(401).json({ erreur: 'Identifiez-vous avec votre numéro de téléphone.', connexion: true });
+  const photos = Array.isArray(req.body?.photos) && req.body.photos.length === 2 ? req.body.photos.map((p) => decoderJpeg(p, MAX_PHOTO_BYTES)) : null;
+  if (!photos || photos.some((p) => !p)) return res.status(400).json({ erreur: 'Deux photos du visage sont nécessaires (JPEG, 3 Mo max).' });
+  if (!quotaVisagesCompte(req.user.id)) return res.status(429).json({ erreur: `${VISAGE_RECHERCHES_JOUR} recherches par jour au maximum. Appelez le 17 ou le 116.` });
+  const descripteurs = [];
+  for (const [i, img] of photos.entries()) {
+    let r;
+    try { r = await vision.visage(img, { exigence: 'stricte' }); } catch { return res.status(400).json({ erreur: 'Photo illisible.' }); }
+    if (r.qualite !== 'ok') return res.status(422).json({ erreur: `Photo ${i + 1} : ${CONSEILS_PHOTO[r.qualite]}`, qualite: r.qualite, photo: i + 1 });
+    descripteurs.push(r.descripteur);
+  }
+  if (vision.distanceVisage(...descripteurs) >= COHERENCE_PHOTOS) {
+    return res.status(422).json({ erreur: CONSEILS_PHOTO.differents, qualite: 'differents' });
+  }
+  const r = correspondanceCitoyenne(descripteurs);
+  journal(req, 'recherche_visage_citoyen', r.avis?.id ?? null,
+    r.avis ? `correspondance ${r.distance.toFixed(2)}` : r.ambigu ? `ambigu (#${r.premier.id})` : 'aucune correspondance');
+  if (r.avis) {
+    // Toute correspondance est signalée : si l'enfant est entre de mauvaises mains, l'identité du demandeur est connue.
+    alerterAutorites(r.avis, { title: '🧒 Recherche par visage : correspondance', body: `Un citoyen identifié a photographié une personne qui ressemble à un avis de ${r.avis.ville}.` },
+      'high', ORG_SENSIBLES);
+  }
+  res.json({ resultat: r.avis || null, ambigu: !!r.ambigu });
+});
+
+// « Ce n'est pas la même personne » : sert à mesurer les erreurs de la reconnaissance.
+app.post('/api/visage/erreur', limiteur(30, 60 * 60 * 1000), (req, res) => {
+  if (!req.user) return res.status(401).json({ erreur: 'Connexion requise.' });
+  const id = Number(req.body?.avis_id) || 0;
+  if (!stmt.avisVisible.get(id)) return res.status(404).json({ erreur: 'Avis introuvable.' });
+  journal(req, 'visage_erreur_signalee', id);
+  res.json({ ok: true });
+});
+
 // Liste + recherche
 app.get('/api/avis', (req, res) => {
   const where = [VISIBLE];
@@ -887,6 +972,12 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
   // Tolérance d'un jour pour les fuseaux horaires en avance sur UTC.
   const demain = new Date(Date.now() + 864e5).toISOString().slice(0, 10);
   if (champs.date_evenement && champs.date_evenement > demain) invalides.push('date_evenement');
+  // Personne trouvée reconnue sur un avis de disparition (recherche par visage) : famille et autorités prévenues.
+  let cible = null;
+  if (b.correspond_a != null && b.correspond_a !== '') {
+    cible = type === 'personne' && champs.statut === 'trouve' ? stmt.avisVisible.get(Number(b.correspond_a) || 0) : null;
+    if (!cible || cible.type !== 'personne' || cible.statut !== 'perdu' || cible.resolu) invalides.push('correspond_a');
+  }
   if (invalides.length) return res.status(400).json({ erreur: 'Champs invalides.', champs: invalides });
   if (!req.org && accusation(champs.titre, champs.description, champs.lieu, champs.vetements)) {
     return res.status(400).json({
@@ -937,6 +1028,7 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
       alerterAutorites(avis, { title: '🔎 Disparition à vérifier', body: `${avis.ville} : un avis attend votre vérification avant publication.` },
         'high', ORG_VERIFICATEURS);
     }
+    if (cible) prevenirTrouve(req, cible, avis, b.partager_tel === true);
     res.status(201).json({ id: avis.id, token, alertes, prive: !!avis.prive, en_attente: !avis.verifie });
     // Analyse en arrière-plan : la publication ne dépend pas de la vision.
     if (photo && TYPES_VISUELS.includes(avis.type)) indexerPhoto(avis).catch((err) => console.error('vision', err.message));
@@ -946,6 +1038,18 @@ app.post('/api/avis', limiteur(Number(process.env.PUBLICATIONS_PAR_HEURE) || 10,
     throw err;
   }
 });
+
+// Un citoyen pense avoir trouvé la personne d'un avis vérifié : message à la famille (avec son numéro vérifié
+// seulement s'il l'accepte), alerte aux autorités de la zone où la personne a été trouvée.
+function prevenirTrouve(req, cible, trouve, partagerTel) {
+  const message = `🧒 ${req.org ? req.org.nom : 'Un citoyen à l\'identité vérifiée'} pense avoir trouvé cette personne à ${trouve.ville}`
+    + `${trouve.lieu ? ` (${trouve.lieu})` : ''}, le ${trouve.date_evenement.split('-').reverse().join('/')}. ${trouve.description}`;
+  const contact = partagerTel ? (req.user?.telephone || req.org?.telephone) : null;
+  db.prepare('INSERT INTO temoignages (avis_id, message, contact) VALUES (?, ?, ?)').run(cible.id, message.slice(0, 1000), contact);
+  notifierFamille(cible.id, { title: '🧒 Votre proche a peut-être été trouvé(e)', body: 'Ouvrez votre avis : un message vous attend. Prévenez aussi la police (17).' });
+  alerterAutorites(trouve, { title: '🧒 Personne recherchée peut-être trouvée', body: `Signalée à ${trouve.ville}. Ouvrez votre tableau de bord.` }, 'high', ORG_SENSIBLES);
+  journal(req, 'trouve_signale', cible.id, `signalement #${trouve.id}${contact ? ' · numéro partagé' : ''}`);
+}
 
 // Seul l'auteur déclare l'avis résolu : tant qu'il ne l'a pas fait, la recherche continue.
 app.post('/api/avis/:id/resolu', limiteur(30, 60 * 1000), (req, res) => {
@@ -1349,7 +1453,17 @@ pro.post('/recherche-visage', sensible, async (req, res) => {
   try { r = await vision.visage(img); } catch { return res.status(400).json({ erreur: 'Photo illisible.' }); }
   const resultats = r.descripteur ? visagesProches(r.descripteur, { statut }) : [];
   journal(req, 'recherche_visage', null, `${statut} · ${r.nb} visage(s) · ${resultats.length} résultat(s)`);
-  res.json({ visages: r.nb, resultats });
+  res.json({ visages: r.nb, qualite: r.qualite, conseil: CONSEILS_PHOTO[r.qualite] || null, resultats });
+});
+
+// Correspondances trouvées par des citoyens et personnes signalées comme trouvées : la police peut rappeler
+// le demandeur (identité vérifiée par SMS). Consultation journalisée.
+pro.get('/correspondances-citoyens', sensible, (req, res) => {
+  journal(req, 'consultation_correspondances');
+  res.json(db.prepare(`SELECT j.id AS jid, j.cree_le AS quand, j.acteur, j.action, j.detail, a.id, a.titre, a.ville, a.photo, a.type, a.resolu
+    FROM journal j JOIN avis a ON a.id = j.avis_id
+    WHERE j.action IN ('recherche_visage_citoyen', 'trouve_signale', 'visage_erreur_signalee') AND j.cree_le > datetime('now', '-14 days')
+    ORDER BY j.id DESC LIMIT 100`).all());
 });
 
 // Notifications de l'organisation : avis à vérifier, correspondances de visage, refus des familles.
@@ -1407,7 +1521,7 @@ const server = app.listen(PORT, () => {
   console.log(`Avis de recherche → http://localhost:${PORT}`);
   if (!sms.configure()) console.warn('⚠️ SMS_PROVIDER non configuré : aucun compte citoyen ne peut être créé.');
   // Charge le modèle de vision dès le démarrage : la première recherche par photo reste rapide.
-  vision.prechauffer().catch((err) => console.error('vision indisponible :', err.message));
+  vision.prechauffer().then(reindexerVisages).catch((err) => console.error('vision indisponible :', err.message));
 });
 
 // Arrêt propre : termine les requêtes en cours puis ferme la base.

@@ -62,6 +62,7 @@ npm test           # 22 tests automatisés (API, alertes, autorités)
 | `TWILIO_SID` / `TWILIO_TOKEN` / `TWILIO_FROM` | — | Alternative Twilio |
 | `SMS_INDICATIFS` | `+221` | Indicatifs acceptés, séparés par des virgules (anti-fraude SMS) |
 | `SMS_MAX_JOUR` | `3000` | Plafond global de SMS par jour (protège la facture) |
+| `VISAGE_RECHERCHES_JOUR` | `10` | Recherches par visage par jour et par compte citoyen |
 
 ## Production
 
@@ -102,13 +103,31 @@ Ces seuils ont été réglés sur des images de test : à ajuster avec de vraies
 ## Reconnaissance faciale
 
 `@vladmandic/face-api` (MIT, modèles inclus dans `node_modules`), exécuté sur le serveur : aucun service externe.
-- **Aucune recherche publique** : la personne qui trouve quelqu'un le signale ; seules la Police, la Gendarmerie,
-  les hôpitaux et la protection de l'enfance comparent les visages. Le déclarant ne voit jamais les résultats.
-- Seule l'empreinte (128 nombres) est stockée, jamais une image de visage ; elle est effacée à la clôture.
-- Une photo n'est indexée que si elle montre **un seul** visage net. 100 recherches / jour / organisation, journalisées.
-- Seuils : `SEUIL_VISAGE` 0,6 (affichage), `SEUIL_VISAGE_FORT` 0,45 (alerte aux autorités, sans nom).
-- **Une ressemblance n'est jamais une identification** : l'interface l'écrit à chaque résultat.
-- Limites connues : seuils réglés sur des photos de test (adultes, peu de diversité). Les modèles publics sont
-  moins précis sur les enfants et certaines carnations : **à évaluer sur de vraies photos avant lancement**.
+
+**Citoyens identifiés** (`/#/visage`, « J'ai trouvé une personne ») — pour les zones loin d'un commissariat :
+- Compte vérifié par SMS obligatoire ; 10 recherches / jour / compte (`VISAGE_RECHERCHES_JOUR`).
+- Recherche **uniquement** parmi les disparitions vérifiées par les autorités et déjà publiques : jamais dans
+  les avis en attente, les personnes trouvées (confidentielles) ou les cas clos. Aucune information privée renvoyée.
+- Deux photos exigées, nettes, de face, une seule personne, visage ≥ 80 px ; les deux doivent montrer la même personne.
+- Résultat montré seulement si les deux photos sont très proches du même avis (distance < 0,40) **et** nettement
+  plus proches de lui que de tout autre (écart ≥ 0,08). Dans le doute : aucun résultat, signalement aux autorités.
+- Le citoyen compare lui-même (photos côte à côte, âge, vêtements, questions à poser) avant de répondre.
+- Chaque recherche est journalisée avec son numéro ; toute correspondance alerte la police, qui voit qui a cherché.
+- « C'est bien elle » : signalement confidentiel + message à la famille (numéro du citoyen seulement s'il l'accepte).
+- Les photos de recherche ne sont jamais enregistrées.
+
+**Autorités** (Police, Gendarmerie, hôpitaux, protection de l'enfance) : recherche dans les disparus et les
+personnes trouvées, seuil large (0,6), résultats présentés comme des indices. 100 recherches / jour / organisation.
+
+**Précision** :
+- Le visage est **redressé** (yeux à l'horizontale) avant calcul. Mesuré sur 17 visages de test : une tête penchée
+  de 20–25° donnait 0,45–0,68 sans redressement (confondue avec une autre personne) ; 0,24 au plus avec.
+  Personnes différentes : 0,52 minimum. Changement de méthode → visages recalculés au démarrage (`PRAGMA user_version`).
+- Contrôles de qualité : netteté (score de détection), taille, visage de profil (lacet), tête penchée.
+- Seul le descripteur (128 nombres) est stocké, jamais une image de visage ; il est effacé à la clôture.
+- **Limites honnêtes** : aucun système de reconnaissance faciale n'est exact à 100 %. Les tests portent sur des
+  photos d'adultes ; les modèles publics sont moins fiables sur les jeunes enfants et certaines carnations.
+  **À évaluer sur de vraies photos (avec l'accord des familles) avant lancement**, et suivre les « Ce n'est pas
+  la même personne » dans le journal.
 - **Cadre légal** : données biométriques et de mineurs → déclaration / autorisation préalable probable auprès
   de la CDP (loi n° 2008-12). À faire valider par un juriste avant la mise en production.

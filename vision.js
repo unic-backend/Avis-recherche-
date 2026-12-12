@@ -103,19 +103,65 @@ function detecterVisages(jpegBuffer) {
   });
 }
 
+// Exigences de qualité. « stricte » : photo prise par un citoyen pour chercher (aucune erreur tolérée) ;
+// « normale » : photo d'un avis, souvent ancienne, choisie par la famille.
+// lacet = rotation gauche-droite de la tête (0 = de face, ~0,5 = de profil), mesuré sur les repères du visage.
+const QUALITES = {
+  stricte: { score: 0.9, largeurPx: 80, lacet: 0.3 },
+  normale: { score: 0.7, largeurPx: 40, lacet: 0.45 },
+};
+const ROULIS_MAX = 15 * Math.PI / 180; // tête penchée au-delà : alignement obligatoire
+
+const moyenne = (pts) => ({ x: pts.reduce((s, p) => s + p.x, 0) / pts.length, y: pts.reduce((s, p) => s + p.y, 0) / pts.length });
+
+/** Yeux, angle de la tête (roulis) et rotation gauche-droite (lacet) d'après les 68 repères. */
+function geometrie(f) {
+  const p = f.landmarks.positions;
+  const og = moyenne(p.slice(36, 42)), od = moyenne(p.slice(42, 48)), nez = p[30];
+  const dx = od.x - og.x, dy = od.y - og.y, ecart2 = dx * dx + dy * dy || 1;
+  const centre = { x: (og.x + od.x) / 2, y: (og.y + od.y) / 2 };
+  return { centre, roulis: Math.atan2(dy, dx), lacet: ((nez.x - centre.x) * dx + (nez.y - centre.y) * dy) / ecart2 };
+}
+
+const detecter = async (img, opt) => faceapi.detectAllFaces(img, opt).withFaceLandmarks().withFaceDescriptors();
+
 /**
- * Descripteur du visage de la photo : { descripteur: Float32Array(128), nb }.
+ * Analyse le visage d'une photo : { nb, qualite, descripteur }.
  * nb = nombre de visages nets ; le descripteur n'est fourni que s'il y en a exactement un
- * (sur une photo de groupe, on ne peut pas savoir qui est la personne recherchée).
+ * (sur une photo de groupe, on ne peut pas savoir qui est la personne recherchée) et que la photo est exploitable.
+ * qualite : 'ok' | 'aucun' | 'plusieurs' | 'petit' | 'flou' | 'profil' | 'incline'.
+ * Le visage est redressé (yeux à l'horizontale) avant le calcul : une tête penchée de 20° suffisait
+ * sinon à faire passer une même personne pour une autre.
  */
-function visage(jpegBuffer) {
+function visage(jpegBuffer, { exigence = 'normale' } = {}) {
+  const q = QUALITES[exigence];
   return enSerie(async () => {
     const opt = await modelesVisages();
     const img = decoder(jpegBuffer);
+    let redresse;
     try {
-      const r = (await faceapi.detectAllFaces(img, opt).withFaceLandmarks().withFaceDescriptors()).filter(nets(img.shape[1]));
-      return { nb: r.length, descripteur: r.length === 1 ? new Float32Array(r[0].descriptor) : null };
-    } finally { img.dispose(); }
+      const r = (await detecter(img, opt)).filter(nets(img.shape[1]));
+      if (r.length !== 1) return { nb: r.length, qualite: r.length ? 'plusieurs' : 'aucun', descripteur: null };
+      const [f] = r;
+      const g = geometrie(f);
+      const refus = (qualite) => ({ nb: 1, qualite, descripteur: null });
+      if (f.detection.score < q.score) return refus('flou');
+      if (f.detection.box.width < q.largeurPx) return refus('petit');
+      if (Math.abs(g.lacet) > q.lacet) return refus('profil');
+      if (Math.abs(g.roulis) < 4 * Math.PI / 180) return { nb: 1, qualite: 'ok', descripteur: new Float32Array(f.descriptor) };
+      // Redressement autour du milieu des yeux, puis nouvelle analyse du visage le plus proche de ce point.
+      const [h, w] = img.shape;
+      redresse = tf.tidy(() => tf.cast(tf.clipByValue(tf.squeeze(tf.image.rotateWithOffset(
+        tf.expandDims(tf.cast(img, 'float32')), g.roulis, 0, [g.centre.x / w, g.centre.y / h])), 0, 255), 'int32'));
+      const proche = (d) => Math.hypot(d.detection.box.x + d.detection.box.width / 2 - g.centre.x, d.detection.box.y + d.detection.box.height / 2 - g.centre.y);
+      const [f2] = (await detecter(redresse, opt)).sort((a, b) => proche(a) - proche(b));
+      if (f2 && proche(f2) < f.detection.box.width) return { nb: 1, qualite: 'ok', descripteur: new Float32Array(f2.descriptor) };
+      return exigence === 'stricte' || Math.abs(g.roulis) > ROULIS_MAX ? refus('incline')
+        : { nb: 1, qualite: 'ok', descripteur: new Float32Array(f.descriptor) };
+    } finally {
+      img.dispose();
+      redresse?.dispose();
+    }
   });
 }
 
@@ -132,7 +178,10 @@ const depuisBlob = (b) => new Float32Array(b.buffer.slice(b.byteOffset, b.byteOf
 /** Attend la fin des calculs en cours (ex. avant une recherche). */
 const attente = () => enSerie(() => {});
 
+// Version du calcul des descripteurs : à incrémenter si la méthode change (les visages enregistrés sont recalculés).
+const VERSION_VISAGE = 2;
+
 module.exports = {
-  empreinte, similarite, detecterVisages, visage, distanceVisage, versBlob, depuisBlob, attente,
+  empreinte, similarite, detecterVisages, visage, distanceVisage, versBlob, depuisBlob, attente, VERSION_VISAGE,
   prechauffer: () => Promise.all([modele(), modelesVisages()]),
 };

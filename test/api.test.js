@@ -686,6 +686,66 @@ test('reconnaissance faciale : réservée aux autorités, indice seulement', asy
   assert.ok(!apres.data.resultats.some((x) => x.id === perdue.id), 'données biométriques effacées');
 });
 
+test('reconnaissance faciale citoyenne : identifiée, stricte, sans fuite', async () => {
+  const C = { Cookie: COMPTE };
+  const chercher = (photos, headers = C) => req('POST', '/api/visage/recherche', { body: { photos }, headers });
+  const b = (o) => visages.visage('b', o);
+
+  const perdu = await creer({ titre: 'Ndeye, 9 ans', sexe: 'F', age: '9', reference_plainte: 'PV 9/2026', photo: b() });
+  // Disparition non vérifiée (peut-être un faux) : jamais dans la recherche citoyenne.
+  const attente = await req('POST', '/api/avis', { body: avisValide({ titre: 'Avis en attente', photo: visages.visage('d') }) });
+  assert.equal(attente.data.en_attente, true);
+  await req('POST', '/api/recherche-photo', { body: { photo: image('B') } }); // attend la fin des analyses
+  await attendre(300);
+
+  assert.equal((await chercher([b(), b()], {})).status, 401, 'compte vérifié obligatoire');
+  assert.equal((await chercher([b()])).status, 400, 'deux photos obligatoires');
+  const groupe = await chercher([visages.groupe(), b()]);
+  assert.deepEqual([groupe.status, groupe.data.qualite, groupe.data.photo], [422, 'plusieurs', 1]);
+  const petit = await chercher([b(), b({ echelle: 0.25 })]);
+  assert.equal(petit.status, 422);
+  assert.ok(['petit', 'flou', 'aucun'].includes(petit.data.qualite), petit.data.qualite);
+  assert.equal((await chercher([b(), visages.visage('e')])).data.qualite, 'differents', 'deux personnes différentes refusées');
+
+  // Même personne, autres cadrages, tête penchée de 25° : retrouvée (le visage est redressé avant comparaison).
+  await req('POST', '/api/pro/notifications', { body: { abonnement: abonnement('hopital-citoyen') }, headers: hopital });
+  recus.length = 0;
+  const ok = await chercher([b({ marge: 0.9, decal: 15, clair: 20, qualite: 75 }), b({ rot: 25, marge: 0.8 })]);
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.resultat?.id, perdu.id);
+  for (const k of ['compte_tel', 'compte_nom', 'reference_plainte', 'lien', 'user_id', 'token_hash', 'visage_distance']) {
+    assert.equal(ok.data.resultat[k], undefined, `${k} jamais transmis au citoyen`);
+  }
+  await attendre(400);
+  assert.ok(recus.some((x) => x.chemin === '/push/hopital-citoyen'), 'autorités prévenues de la correspondance');
+  assert.ok((await req('GET', '/api/admin/journal', { headers: A })).data
+    .some((j) => j.action === 'recherche_visage_citoyen' && j.avis_id === perdu.id && /^compte:\d+ \+221/.test(j.acteur)), 'recherche journalisée avec l\'identité');
+
+  // Personne non vérifiée, signalement confidentiel « trouvé » ou inconnue : aucun résultat.
+  assert.equal((await chercher([visages.visage('d'), visages.visage('d', { decal: 10 })])).data.resultat, null, 'avis en attente invisible');
+  assert.equal((await chercher([visages.visage('a'), visages.visage('a', { decal: 10 })])).data.resultat, null, 'personnes trouvées et cas clos exclus');
+  assert.equal((await chercher([visages.visage('e'), visages.visage('e', { decal: 10 })])).data.resultat, null);
+
+  // « Ce n'est pas la même personne » : journalisé pour mesurer les erreurs.
+  assert.equal((await req('POST', '/api/visage/erreur', { body: { avis_id: perdu.id }, headers: C })).status, 200);
+
+  // « C'est bien elle » : signalement confidentiel, message à la famille, numéro partagé seulement si accepté.
+  const refuse = await req('POST', '/api/avis', { body: avisValide({ statut: 'trouve', titre: 'Fillette', correspond_a: attente.data.id }) });
+  assert.deepEqual([refuse.status, refuse.data.champs], [400, ['correspond_a']], 'jamais vers un avis non vérifié');
+  const trouve = await req('POST', '/api/avis', { body: avisValide({ statut: 'trouve', titre: 'Fillette trouvée au marché', ville: 'Thiès',
+    description: 'Elle attend avec moi devant la pharmacie.', correspond_a: perdu.id, partager_tel: true, photo: b({ decal: 12 }) }) });
+  assert.equal(trouve.status, 201);
+  assert.equal(trouve.data.prive, true);
+  const msgs = (await req('GET', `/api/avis/${perdu.id}/temoignages`, { headers: { 'X-Token': perdu.token } })).data;
+  assert.match(msgs[0].message, /pense avoir trouvé cette personne à Thiès/);
+  assert.equal(msgs[0].contact, '+221775550001');
+  assert.ok((await req('GET', '/api/admin/journal', { headers: A })).data.some((j) => j.action === 'trouve_signale' && j.avis_id === perdu.id));
+  // Les autorités habilitées voient qui a reconnu la personne, pour le rappeler ; pas les associations.
+  const corr = await req('GET', '/api/pro/correspondances-citoyens', { headers: hopital });
+  assert.ok(corr.data.some((j) => j.id === perdu.id && j.action === 'recherche_visage_citoyen' && j.acteur.includes('+221775550001')));
+  assert.equal((await req('GET', '/api/pro/correspondances-citoyens', { headers: association })).status, 403);
+});
+
 test('limite anti-spam des publications', async () => {
   let r;
   for (let i = 0; i < 102; i++) r = await req('POST', '/api/avis', { body: avisValide() });

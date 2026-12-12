@@ -499,3 +499,22 @@ select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px
 .visage-resultats { flex-basis: 100%; display: grid; gap: .75rem; }
 .journal-liste { list-style: none; margin: 0; padding: 0; display: grid; gap: .35rem; font-size: .85rem; max-height: 420px; overflow: auto; }
 .journal-liste li { padding: .4rem .6rem; border-radius: 8px; background: var(--surface-2); overflow-wrap: anywhere; }
+
+/* ---------- J'ai trouvé une personne (recherche par visage) ---------- */
+.visage-slots { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; margin: .75rem 0 1rem; }
+.visage-slot {
+  aspect-ratio: 3 / 4; display: grid; place-items: center; overflow: hidden; cursor: pointer;
+  border: 2px dashed var(--border); border-radius: var(--radius); background: var(--surface-2);
+  color: var(--muted); font-weight: 650; text-align: center; padding: .5rem;
+}
+.visage-slot:hover, .visage-slot:focus-within { border-color: var(--accent); color: var(--accent); }
+.visage-slot img { width: 100%; height: 100%; object-fit: cover; border-radius: calc(var(--radius) - 4px); }
+.visage-slot.a-refaire { border-color: var(--danger); color: var(--danger); }
+.slot-vide::before { content: "📷"; display: block; font-size: 2rem; margin-bottom: .35rem; }
+.resultat-visage { padding: 1.1rem; display: grid; gap: .75rem; margin-top: 1rem; }
+.resultat-visage h2 { margin: 0; }
+.comparaison { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+.comparaison figure { margin: 0; text-align: center; }
+.comparaison img, .comparaison .placeholder { width: 100%; height: auto; aspect-ratio: 3 / 4; object-fit: cover; border-radius: var(--radius-sm); background: var(--surface-2); }
+.comparaison figcaption { font-size: .8rem; color: var(--muted); margin-top: .25rem; }
+.resultat-visage .meta { white-space: normal; overflow: visible; }

@@ -267,6 +267,7 @@ function vueListe() {
         h('p', { class: 'lead' }, 'Personnes disparues, animaux et objets perdus ou trouvés. Publiez un avis gratuitement et partagez-le en un clic.'),
         recherche,
         h('div', { class: 'hero-links' },
+          h('a', { class: 'hero-link', href: '#/visage' }, '🧒 J\'ai trouvé une personne'),
           h('a', { class: 'hero-link', href: '#/photo' }, '📷 Rechercher par photo'),
           h('a', { class: 'hero-link', href: '#/verifier' }, '🔎 Vérifier avant d\'acheter')))),
     h('div', { class: 'container' },
@@ -381,6 +382,7 @@ async function vueDetail(id) {
     0: '⚠️ Aucun visage net sur la photo : la reconnaissance faciale des autorités ne peut pas aider. Une photo de face, récente, est préférable.',
     1: '✓ Photo utilisable par les autorités pour la reconnaissance faciale.',
     2: '⚠️ Plusieurs visages sur la photo : la reconnaissance faciale est désactivée pour cet avis.',
+    3: '⚠️ Visage trop petit, flou ou de profil : la reconnaissance faciale ne peut pas l\'utiliser. Une photo de face, nette et récente, est préférable.',
   }[a.visage];
 
   // Contact sécurisé : le témoin écrit via la plateforme, sans voir le numéro de la famille.
@@ -898,8 +900,7 @@ function vuePhoto() {
     h('a', { href: '#/', class: 'back' }, '← Retour'),
     h('h1', {}, '📷 Recherche par photo'),
     h('p', { class: 'lead' }, 'Photographiez un objet, un animal ou un véhicule : la plateforme trouve les annonces qui lui ressemblent.'),
-    h('p', { class: 'help' }, 'Pour une personne trouvée, ne cherchez pas vous-même : ', h('a', { href: '#/nouveau' }, 'signalez-la aux autorités'),
-      '. Elles seules comparent les visages, pour la sécurité de tous.'),
+    h('p', { class: 'help' }, 'Vous avez trouvé un enfant ou une personne égarée ? ', h('a', { href: '#/visage' }, 'Utilisez la recherche par visage sécurisée'), '.'),
     h('div', { class: 'filters' },
       groupeChips(etat, 'type', [['objet', '📦 Objets'], ['animal', '🐾 Animaux'], ['vehicule', '🚗 Véhicules']], 'Catégorie', chercher),
       groupeChips(etat, 'statut', [['trouve', 'Parmi les trouvés'], ['perdu', 'Parmi les perdus'], ['vole', 'Parmi les volés']], 'Chercher', chercher)),
@@ -939,6 +940,157 @@ function vueVerifier() {
     h('h1', {}, '🔎 Vérifier avant d\'acheter'),
     h('p', { class: 'lead' }, 'Moto, voiture, téléphone d\'occasion : vérifiez en un instant qu\'il n\'a pas été déclaré volé.'),
     form, resultat));
+}
+
+// ---------- Vue : j'ai trouvé une personne (recherche par visage, citoyens identifiés) ----------
+async function vueVisage() {
+  setTitle('J\'ai trouvé une personne');
+  const page = h('div', { class: 'container narrow' },
+    h('a', { href: '#/', class: 'back' }, '← Retour'),
+    h('h1', {}, '🧒 J\'ai trouvé une personne'),
+    h('p', { class: 'lead' }, 'Un enfant ou une personne égarée ? Vérifiez en 1 minute si sa famille la recherche.'),
+    h('div', { class: 'notice attente' },
+      h('strong', {}, 'D\'abord, sa sécurité'),
+      h('ol', { class: 'etapes' },
+        h('li', {}, 'Restez avec elle dans un lieu public, à la vue de tous.'),
+        h('li', {}, 'Appelez le ', h('a', { href: 'tel:116' }, '116'), ' (enfant) ou le ', h('a', { href: 'tel:17' }, '17'), ' (police) si vous le pouvez.'),
+        h('li', {}, 'Ne publiez jamais sa photo sur les réseaux sociaux.'))));
+  $main.replaceChildren(page);
+  const compte = await monCompte();
+  if (!compte) {
+    page.append(h('p', { class: 'help' }, 'Pour protéger les enfants, seule une personne identifiée peut faire cette recherche.'),
+      blocConnexion(() => vueVisage()));
+    return;
+  }
+
+  const photos = [null, null];
+  const zone = h('div', { 'aria-live': 'polite' });
+  const btn = h('button', { class: 'btn btn-primary block', type: 'button', disabled: true }, '🔎 Rechercher parmi les avis');
+  const slot = (i) => {
+    const input = h('input', { type: 'file', accept: 'image/*', capture: 'user', class: 'visually-hidden', 'aria-label': `Photo ${i + 1} du visage` });
+    const label = h('label', { class: 'visage-slot' }, h('span', { class: 'slot-vide' }, `Photo ${i + 1}`), input);
+    input.addEventListener('change', async () => {
+      const f = input.files[0];
+      input.value = '';
+      if (!f) return;
+      try {
+        photos[i] = await compresserPhoto(f);
+        label.firstChild.replaceWith(h('img', { src: photos[i].miniature, alt: `Photo ${i + 1}` }));
+        label.classList.remove('a-refaire');
+        btn.disabled = !photos.every(Boolean);
+        zone.replaceChildren();
+      } catch { toast('Image illisible. Reprenez la photo.', 'error'); }
+    });
+    const reset = () => { photos[i] = null; label.firstChild.replaceWith(h('span', { class: 'slot-vide' }, `Reprendre la photo ${i + 1}`)); label.classList.add('a-refaire'); btn.disabled = true; };
+    return { label, reset };
+  };
+  const slots = [slot(0), slot(1)];
+
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    zone.replaceChildren(h('p', { class: 'help' }, 'Comparaison en cours… (quelques secondes)'));
+    try {
+      const r = await api('/api/visage/recherche', { method: 'POST', body: JSON.stringify({ photos: photos.map((p) => p.photo) }) });
+      zone.replaceChildren(r.resultat ? resultat(r.resultat) : aucun(r.ambigu));
+      zone.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (e) {
+      if (e.data?.connexion) { compteP = null; return vueVisage(); }
+      if (e.data?.qualite) (e.data.photo ? [slots[e.data.photo - 1]] : slots).forEach((s) => s.reset());
+      zone.replaceChildren(h('p', { class: 'notice danger' }, e.message));
+    } finally { btn.disabled = !photos.every(Boolean); }
+  });
+
+  const signaler = (cible) => h('button', { class: 'btn btn-primary', onclick: () => zone.replaceChildren(formTrouve(cible)) },
+    cible ? '✅ Oui, c\'est bien elle / lui' : '📣 Signaler la personne trouvée');
+
+  function resultat(a) {
+    const faits = [
+      a.age != null && `${a.age} ans`, a.sexe && (a.sexe === 'F' ? 'fille / femme' : 'garçon / homme'),
+      a.taille_cm && `${a.taille_cm} cm`, `disparu(e) le ${dateFr(a.date_evenement)} à ${a.ville}`,
+    ].filter(Boolean).join(' · ');
+    return h('section', { class: 'card resultat-visage' },
+      h('p', { class: 'kicker' }, '⚠️ Correspondance probable : à vérifier'),
+      h('div', { class: 'comparaison' },
+        h('figure', {}, h('img', { src: photos[0].miniature, alt: 'Votre photo' }), h('figcaption', {}, 'Votre photo')),
+        h('figure', {}, photoEl(a, 'cand-img'), h('figcaption', {}, 'Avis de recherche'))),
+      h('h2', {}, a.titre),
+      h('p', { class: 'meta' }, faits),
+      a.vetements && h('p', { class: 'meta' }, `Vêtements : ${a.vetements}`),
+      h('div', { class: 'notice' },
+        h('strong', {}, 'Vérifiez avant de répondre'),
+        h('ul', {},
+          h('li', {}, 'L\'âge, la taille et les signes particuliers correspondent-ils ?'),
+          h('li', {}, 'Demandez-lui son prénom et celui de ses parents.'),
+          h('li', {}, 'Un visage peut ressembler à un autre : en cas de doute, répondez « Non ».'))),
+      h('div', { class: 'actions' },
+        signaler(a),
+        h('button', { class: 'btn btn-ghost', onclick: async (e) => {
+          e.currentTarget.disabled = true;
+          await api('/api/visage/erreur', { method: 'POST', body: JSON.stringify({ avis_id: a.id }) }).catch(() => {});
+          zone.replaceChildren(aucun(false, 'Merci. '));
+        } }, '❌ Non, ce n\'est pas la même personne')),
+      h('p', { class: 'help' }, h('a', { href: `#/avis/${a.id}` }, 'Voir l\'avis complet')));
+  }
+
+  function aucun(ambigu, prefixe = '') {
+    return h('section', { class: 'notice' },
+      h('strong', {}, ambigu ? 'Plusieurs avis se ressemblent : impossible d\'être certain.' : `${prefixe}Aucun avis ne correspond avec certitude.`),
+      h('p', {}, 'Cela ne veut pas dire que personne ne la cherche : sa famille n\'a peut-être pas encore publié d\'avis. '
+        + 'Signalez-la : les autorités comparent son visage avec tous les signalements et vous rappellent.'),
+      h('div', { class: 'actions' }, signaler(null), h('a', { class: 'btn btn-ghost', href: 'tel:17' }, '📞 Appeler le 17')));
+  }
+
+  function formTrouve(cible) {
+    const loc = champLocalite('ville', 'Où est la personne maintenant ?');
+    const lieu = h('input', { name: 'lieu', maxlength: 160, placeholder: 'Ex. : devant la pharmacie du marché' });
+    const message = h('textarea', { name: 'description', required: true, minlength: 10, maxlength: 3000, rows: 3,
+      placeholder: 'Comment va-t-elle ? Que dit-elle ? Où l\'attendez-vous ?' });
+    const partager = h('input', { type: 'checkbox', name: 'partager_tel' });
+    const envoyer = h('button', { class: 'btn btn-primary block', type: 'submit' }, cible ? 'Prévenir la famille et les autorités' : 'Prévenir les autorités');
+    const form = h('form', { class: 'form', novalidate: true },
+      h('h2', {}, cible ? `Prévenir la famille de « ${cible.titre} »` : 'Signaler la personne trouvée'),
+      loc.el,
+      champ('Précisions sur le lieu', lieu),
+      champ('Message', message),
+      cible && h('label', { class: 'consent' }, partager,
+        h('span', {}, `Donner mon numéro (${compte.telephone}) à la famille, vérifiée par les autorités, pour qu'elle m'appelle.`)),
+      h('p', { class: 'help' }, 'Votre signalement est confidentiel : seuls la famille et les autorités le voient.'),
+      envoyer);
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const z = loc.valeur();
+      if (!z) { form.ville.setAttribute('aria-invalid', 'true'); form.ville.focus(); return toast('Indiquez où se trouve la personne.', 'error'); }
+      if (message.value.trim().length < 10) { message.focus(); return toast('Message trop court (10 caractères minimum).', 'error'); }
+      envoyer.disabled = true;
+      try {
+        await api('/api/avis', { method: 'POST', body: JSON.stringify({
+          type: 'personne', statut: 'trouve', titre: (cible ? `Ressemble à : ${cible.titre}` : 'Personne trouvée').slice(0, 120),
+          description: message.value, ville: z.label.slice(0, 80), lieu: lieu.value, lat: z.lat, lng: z.lng,
+          date_evenement: new Date().toISOString().slice(0, 10), contact_nom: compte.nom.slice(0, 80), contact_tel: compte.telephone,
+          contact_public: false, photo: photos[0].photo, miniature: photos[0].miniature,
+          correspond_a: cible?.id, partager_tel: partager.checked,
+        }) });
+        zone.replaceChildren(h('section', { class: 'notice ok' },
+          h('strong', {}, cible ? '✅ La famille et les autorités sont prévenues.' : '✅ Les autorités sont prévenues.'),
+          h('p', {}, 'Restez avec la personne si vous le pouvez, dans un lieu public. Ne la confiez qu\'à la police ou à une famille dont l\'identité a été vérifiée.'),
+          h('div', { class: 'actions' }, h('a', { class: 'btn btn-primary', href: 'tel:17' }, '📞 Appeler le 17'), h('a', { class: 'btn btn-ghost', href: '#/mes-avis' }, 'Mes avis'))));
+      } catch (err) {
+        envoyer.disabled = false;
+        if (err.data?.connexion) { compteP = null; return vueVisage(); }
+        toast(err.message, 'error');
+      }
+    });
+    return form;
+  }
+
+  page.append(
+    h('h2', { class: 'section-title' }, '📷 Deux photos de son visage'),
+    h('p', { class: 'help' }, 'De face, à environ 1 mètre, à la lumière, une seule personne sur la photo. Prenez-les l\'une après l\'autre.'),
+    h('div', { class: 'visage-slots' }, slots.map((s) => s.label)),
+    btn,
+    h('p', { class: 'help' }, '🔒 Les photos ne sont pas conservées. La recherche porte seulement sur les avis vérifiés par les autorités. '
+      + 'Elle est enregistrée avec votre identité, et les autorités sont prévenues en cas de correspondance.'),
+    zone);
 }
 
 // ---------- Rapprochements (autorités et admin) ----------
@@ -1366,6 +1518,23 @@ async function vuePro() {
       form);
   }
 
+  // Citoyens identifiés ayant reconnu une personne recherchée : la police peut les rappeler.
+  function blocCorrespondancesCitoyens() {
+    const el = h('div', { class: 'journal' }, h('p', { class: 'help' }, 'Chargement…'));
+    const LIB = { recherche_visage_citoyen: '🔎 Recherche avec correspondance', trouve_signale: '🧒 Déclare l\'avoir trouvée', visage_erreur_signalee: '❌ « Pas la même personne »' };
+    api('/api/pro/correspondances-citoyens').then((liste) => el.replaceChildren(liste.length
+      ? h('ul', { class: 'journal-liste' }, liste.map((j) => {
+        const tel = /\+\d{8,15}/.exec(j.acteur)?.[0];
+        return h('li', {},
+          h('span', { class: 'meta' }, `${dateFr(j.quand)} · `), `${LIB[j.action]} · `,
+          h('a', { href: `#/avis/${j.id}` }, j.titre), ` (${j.ville})`,
+          tel && [' · Citoyen : ', h('a', { href: `tel:${tel}` }, tel)], j.detail ? ` · ${j.detail}` : '');
+      }))
+      : h('p', { class: 'help' }, 'Aucune correspondance ces 14 derniers jours.')))
+      .catch((e) => el.replaceChildren(h('p', { class: 'help' }, e.message)));
+    return el;
+  }
+
   // Recherche par visage : réservée aux autorités habilitées, journalisée, résultats = simples pistes.
   function blocRechercheVisage() {
     const etatV = { statut: 'perdu' };
@@ -1379,11 +1548,7 @@ async function vuePro() {
       try {
         const { photo } = await compresserPhoto(f);
         const r = await api('/api/pro/recherche-visage', { method: 'POST', body: JSON.stringify({ photo, statut: etatV.statut }) });
-        if (r.visages !== 1) {
-          return res.replaceChildren(h('p', { class: 'notice' }, r.visages === 0
-            ? 'Aucun visage net détecté. Prenez la photo de face, bien éclairée, visage en grand.'
-            : `${r.visages} visages détectés. Cadrez une seule personne.`));
-        }
+        if (r.qualite !== 'ok') return res.replaceChildren(h('p', { class: 'notice' }, r.conseil || 'Photo inexploitable.'));
         res.replaceChildren(
           h('p', { class: 'notice danger' }, '⚠️ Simple indice. Une ressemblance n\'est jamais une identification : vérifiez l\'identité (pièce, famille, témoins) avant toute décision.'),
           ...(r.resultats.length ? r.resultats.map((p) => h('article', { class: 'rappro-trouve' },
@@ -1445,7 +1610,9 @@ async function vuePro() {
       h('h2', { class: 'section-title' }, '🔎 Personnes trouvées à rapprocher'),
       blocRapprochements('/api/pro/rapprochements', {}, vuePro),
       h('h2', { class: 'section-title' }, '🧑 Recherche par visage'),
-      blocRechercheVisage()],
+      blocRechercheVisage(),
+      h('h2', { class: 'section-title' }, '🧒 Correspondances signalées par des citoyens'),
+      blocCorrespondancesCitoyens()],
     h('h2', { class: 'section-title' }, 'Avis de ma zone'),
     stats,
     h('div', { class: 'filters' },
@@ -1476,6 +1643,7 @@ function router() {
   else if (route === 'partenaires') vuePartenaires();
   else if (route === 'photo') vuePhoto();
   else if (route === 'verifier') vueVerifier();
+  else if (route === 'visage') vueVisage();
   else vueListe();
   focusMain();
 }
